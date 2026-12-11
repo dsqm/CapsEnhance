@@ -47,9 +47,9 @@ typedef struct {
                          ★ 文案长没关系：帮助图的字号是**逐键帽实测**的，长文案的键
                          （如这里的 F4）会自动用小一号的字，不拖累其他键。 */
     int      labelSizePx; /* 帮助图上这条功能名的**字号微调**（像素，负值 = 再小几像素；
-                          0 = 只按文案实测）。用于"实测结果看着仍偏大"的两行文案 ——
-                          例如 V 的"纯文本|粘贴"三字一行，实测能顶到最大档，但那样
-                          撑满键帽宽度、比同类两行文案显眼，需要单独降下来。 */
+                          0 = 只按文案实测）。★ 目前**没有任何动作使用**它（曾用于 V，
+                          已证明无效并删除，见 ACT_PASTEPLAIN 那条的注释）。保留这个字段，
+                          是给将来"逐键帽实测仍偏大"的情况留一个出口。 */
 } ActionDef;
 
 /* 顺序不敏感，ActOfVk 线性扫（表很小，且只在按键事件里查一次）。 */
@@ -75,7 +75,7 @@ static const ActionDef kActions[] = {
     { ACT_WORD_R,    'O',        0,          DIR_RIGHT, ACTF_WORDJUMP, "词→(O)", "词→" },
     /* 挪窗口：单发命令（不发键、与光标/选区无关）。位置由光标决定，所以
        "增强模式发 3 次"没有意义 —— SINGLE_SHOT 同时挡掉重复与松手补齐。 */
-    { ACT_MOVEWIN,   'Q',        0,          -1, ACTF_SINGLE_SHOT | ACTF_NO_SHIFT | ACTF_MOVEWIN, "窗口→光标(Q)", "窗口" },
+    { ACT_MOVEWIN,   'Q',        0,          -1, ACTF_SINGLE_SHOT | ACTF_NO_SHIFT | ACTF_MOVEWIN, "窗口→光标(Q)", "窗口移到|光标处" },
     /* 窗口置顶（T）：翻转类，按一次切一次 —— 与 Caps(Tab) 同理必须是单发。
        逻辑与视觉对齐 PowerToys 的 AlwaysOnTop（见 src/pin.cpp 的文件头）：
        钉住时外面套一圈强调色边框、响一声 Speech On，放开时响 Speech Sleep。 */
@@ -100,8 +100,13 @@ static const ActionDef kActions[] = {
        （ACT_CLIPLIST，随整个剪贴板模块一起移除）—— 语义一脉相承：
        V 就是"剪贴板 -> 粘"。做法与 Ditto / clippi / QuickClipboard 一致：
        把剪贴板收成纯文本格式，再注入目标程序认的粘贴键（控制台系是 Shift+Insert）。
-       为什么必须单发：每次都要抢全局剪贴板并注入按键，长按重复就是连刷剪贴板。 */
-    { ACT_PASTEPLAIN, 'V',       0,          -1, ACTF_SINGLE_SHOT | ACTF_NO_SHIFT | ACTF_PASTEPLAIN, "纯文本粘贴(V)", "纯文本|粘贴", -2 },
+       为什么必须单发：每次都要抢全局剪贴板并注入按键，长按重复就是连刷剪贴板。
+       ★ labelSizePx 的 -2 已删除：帮助图的功能名字号是**逐键帽实测**的，两行文案
+       还要过一条行高限制（`TM_HEIGHT <= CAP_H_K * FUNC_H * 0.34`）。这条限制把
+       V/C 这类两行文案在任何 DPI 下都压到同一档，于是 -2 永远被 9px 下限吃掉、
+       完全无效。删掉之后 Q（"窗口移到|光标处"）/ V / C 三条在 100%~200% 缩放下
+       字号完全一致。 */
+    { ACT_PASTEPLAIN, 'V',       0,          -1, ACTF_SINGLE_SHOT | ACTF_NO_SHIFT | ACTF_PASTEPLAIN, "纯文本粘贴(V)", "纯文本|粘贴" },
     /* 系统音量：走普通"发键"通道（outVk = 多媒体键，系统自己处理，与前台程序无关）。
        静音是**开关**：重复一次就多切一次（来回横跳），必须单发 —— 与 Caps(Tab) 同理。
        音量加减是**步进**：长按重复（与真实音量键的手感一致，重复节奏即引擎的
