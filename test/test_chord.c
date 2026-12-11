@@ -50,6 +50,12 @@ static void ResetImeRec(void) {
 #include <stdio.h>
 #include "test_fails.h"   /* 失败项清单：汇总时再列一遍，省得往上翻 */
 
+/* 场景AO 用：把"系统里的 CapsLock 锁定状态"换成可控值。
+   真去切系统 CapsLock 会把跑测试的人的键盘锁成大写，所以 main.c 留了
+   g_capsStateFn 这个替换点（看门狗只通过 CapsLockedNow() 读状态）。 */
+static BOOL s_fakeCapsLock = FALSE;
+static BOOL FakeCapsLocked(void) { return s_fakeCapsLock; }
+
 /* 按词跳转桩：本测试只验证模式修饰/补齐/自动滚动，不测文本解析。
    g_slowJumpMs != 0 时模拟"真按词跳转要几百毫秒"（同步 IPC + COM 往返），
    供场景AC构造"跳词占住执行线程时又按键"的确定性时序。
@@ -275,6 +281,49 @@ static LONGLONG LogSize(void) {
     WIN32_FILE_ATTRIBUTE_DATA d;
     if (!GetFileAttributesExW(p, GetFileExInfoStandard, &d)) return -1;
     return ((LONGLONG)d.nFileSizeHigh << 32) | (LONGLONG)d.nFileSizeLow;
+}
+/* 指定那份日志里是否出现过 needle（逐行 strstr）。
+   日志内容按 UTF-8 写，而本 TU 用 /utf-8 编译，所以源码里的中文字面量可以直接比 ——
+   场景AN 要钉住"哪几行必须出现在记录里"，没有这个就只能数文件大小。 */
+static BOOL LogHasIn(const WCHAR* path, const char* needle) {
+    FILE* fp = NULL;
+    if (!path || !path[0] || _wfopen_s(&fp, path, L"rb") != 0 || !fp) return FALSE;
+    char line[1024];
+    BOOL hit = FALSE;
+    while (!hit && fgets(line, sizeof(line), fp))
+        if (strstr(line, needle)) hit = TRUE;
+    fclose(fp);
+    return hit;
+}
+/* 找到含 needle 的那一行，把整行拷进 out（场景AP 要看行首那截）。
+   与 LogHasIn 同一套逐行比对，只是多带一份内容出来。 */
+static BOOL LogLineWith(const WCHAR* path, const char* needle, char* out, size_t cap) {
+    if (out && cap) out[0] = 0;
+    FILE* fp = NULL;
+    if (!path || !path[0] || !out || !cap) return FALSE;
+    if (_wfopen_s(&fp, path, L"rb") != 0 || !fp) return FALSE;
+    char line[1024];
+    BOOL hit = FALSE;
+    while (!hit && fgets(line, sizeof(line), fp)) {
+        if (strstr(line, needle)) {
+            strncpy_s(out, cap, line, _TRUNCATE);
+            hit = TRUE;
+        }
+    }
+    fclose(fp);
+    return hit;
+}
+
+/* 行首是不是 `<YYYY-MM-DD> ` 这个形状。
+   只判形状、不跟"今天"比：跨零点那一下正好写日志时，比日期反而会飘；
+   这里要钉的是"日期在行首、格式完整"，具体日期由文件名负责。 */
+static BOOL IsDatePrefix(const char* s) {
+    if (!s) return FALSE;
+    for (int i = 0; i < 10; i++) {
+        if (i == 4 || i == 7) { if (s[i] != '-') return FALSE; }
+        else if (s[i] < '0' || s[i] > '9') return FALSE;
+    }
+    return s[10] == ' ';
 }
 /* 模拟鼠标的其它动作（按键按下/抬起、移动、横滚轮）。
    持续滚动的"按任意键（含鼠标）终止"规则要靠它来验。 */
@@ -2788,6 +2837,171 @@ int main(void) {
         CHECK(PinCornerRadiusFor(0) == 8, "AL: DWMWCP_DEFAULT -> 8");
         CHECK(PinCornerRadiusFor(1) == 0, "AL: DONOTROUND -> 直角");
         CHECK(PinCornerRadiusFor(-1) == 0, "AL: 拿不到角偏好（Win10）-> 直角");
+    }
+
+    /* ---- 场景AN：记录的**第二个入口**（托盘菜单）与"前情" ----
+       为什么单独钉住这条路：托盘菜单是钩子失效时**唯一还能用**的记录入口
+       （见 main.c 的 RecToggle）。它一旦退化成"只有 C+` 才走的那一段"的复制品，
+       失效现场就再次没有日志 —— 而这正是加它的理由。
+       菜单本身的 TrackPopupMenu 在测试里是桩（见文件头），所以这里直接调菜单项
+       背后那个函数：RecToggle(REC_SRC_TRAY)。 */
+    {
+        if (g_state.paused) ApplyPauseState();      /* 前置：暂停态下钩子整段不介入 */
+        if (g_recording.load()) RecToggle(REC_SRC_CHORD);
+        g_balloonPath[0] = 0;
+
+        /* 前情：先塞一条独一无二的标记，看它会不出现记录开头 */
+        RecHistAdd("AN 前情标记");
+
+        RecToggle(REC_SRC_TRAY);
+        CHECK(g_recording.load(), "AN: 托盘菜单能开始记录（这条路不经过键盘钩子）");
+        WCHAR firstLog[MAX_PATH];
+        wcscpy_s(firstLog, MAX_PATH, g_logPath);
+        CHECK(firstLog[0] != 0, "AN: 开记录时给出了本次日志的绝对路径");
+        CHECK(LogHasIn(firstLog, "REC START（托盘菜单）"),
+              "AN: 开头写清记录是由哪个入口开的");
+        CHECK(LogHasIn(firstLog, "跳过焦点探测"),
+              "AN: 从托盘开记录时不做焦点探测（此刻前台是菜单自己）");
+        CHECK(LogHasIn(firstLog, "状态: 暂停="), "AN: 开场快照写了当时的运行状态");
+        CHECK(LogHasIn(firstLog, "AN 前情标记"),
+              "AN: 记录开头带上了「开启之前」的事件（失效往往发生在开记录之前）");
+        CHECK(g_balloonPath[0] == 0,
+              "AN: 开始记录的气泡不可点（隐私提示，没有可打开的「所在位置」）");
+
+        /* 记录期间按 Caps：必须留下"钩子收到了它、并且接管了"的证据。
+           没有这一行时，日志里"按了没反应"与"根本没按"看起来完全一样。 */
+        Key(CLI_CAPS, TRUE); Pump(10);
+        Key(CLI_CAPS, FALSE); Pump(10);
+        CHECK(LogHasIn(firstLog, "Caps 按下：介入和弦"),
+              "AN: 记录期间按 Caps 会留下「钩子收到了」的证据");
+
+        RecToggle(REC_SRC_TRAY);
+        CHECK(!g_recording.load(), "AN: 同一个入口能结束记录");
+        CHECK(LogHasIn(firstLog, "REC END"), "AN: 结束行落在同一份日志里");
+        CHECK(g_balloonPath[0] != 0 && _wcsicmp(g_balloonPath, firstLog) == 0,
+              "AN: 结束气泡的目标就是这份日志（与 C+` 那条一致）");
+
+        /* 环形缓冲：灌满之后只保留最近 REC_HIST_MAX 条，最新的一定在、最老的被挤掉 */
+        for (int i = 0; i < REC_HIST_MAX + 20; i++) RecHistAdd("AN 灌满 %d", i);
+        RecHistAdd("AN 最新标记");
+        RecToggle(REC_SRC_TRAY);
+        WCHAR secondLog[MAX_PATH];
+        wcscpy_s(secondLog, MAX_PATH, g_logPath);
+        CHECK(LogHasIn(secondLog, "AN 最新标记"), "AN: 灌满之后仍在缓冲里的最新一条被写出");
+        CHECK(LogHasIn(secondLog, "开启记录之前的最近 96 条事件"),
+              "AN: 前情条数被封顶（96 条），不会越写越长");
+        CHECK(!LogHasIn(secondLog, "AN 灌满 0"), "AN: 最老的条目已被环形缓冲挤掉");
+        RecToggle(REC_SRC_TRAY);
+        CHECK(!g_recording.load(), "AN: 收尾 —— 记录已关闭");
+
+        /* 日志格式化：宽字符串必须转 UTF-8 再用 %s —— 用 %S/%ls 时 CRT 的窄字符
+           转换（默认 "C" locale 只认 ASCII）会把整行清空，告警就只剩一个 "!! "。 */
+        {
+            char u8[64];
+            W2U8(L"中文（括号）", u8, sizeof(u8));
+            CHECK(u8[0] != 0 && strstr(u8, "（") != NULL,
+                  "AN: 宽字符串转 UTF-8 不丢非 ASCII（告警行不会变成空的）");
+
+            char fgn[64];
+            FgProcTextA(NULL, fgn, sizeof(fgn));
+            CHECK(strstr(fgn, "没有前台窗口") != NULL, "AN: 前台进程描述有兜底文案");
+        }
+
+        /* 超长行：缓冲区 192 字节时代实测整行被清空（日志里只剩一个时间戳）。
+           现在必须"截断但保留内容" —— 告警行带上前台进程名本来就会超过 400 字节。 */
+        {
+            char longMsg[600];
+            memset(longMsg, 'x', sizeof(longMsg) - 1);
+            longMsg[sizeof(longMsg) - 1] = 0;
+            RecHistAdd("AN 长行 %s", longMsg);
+            RecToggle(REC_SRC_TRAY);
+            WCHAR log3[MAX_PATH];
+            wcscpy_s(log3, MAX_PATH, g_logPath);
+            CHECK(LogHasIn(log3, "AN 长行 xxxx"),
+                  "AN: 超长前情行被截断但仍保留内容（不会被清空）");
+            RecToggle(REC_SRC_TRAY);
+            CHECK(!g_recording.load(), "AN: 收尾 —— 记录已关闭");
+        }
+    }
+
+    /* ---- 场景AO：CapsLock 自切的分类（"反着按"不算失效） ----
+       判据①原先靠"记账 / 扣账"压制误报，账一有偏差就误伤：实测用户按错顺序
+       （先按 J 再按 Caps）时，那一下 CapsLock 切换本来是**故意放行**的，却弹了
+       "映射疑似失效"。现在改成直接看事实：这一次 Caps 是我们**放行**的还是
+       **吞掉**的。两个方向都要钉住：
+         ① 放行（反着按）→ 切换是预期，绝不告警；
+         ② 吞掉却还是被切 → 真异常，必须记下来。 */
+    {
+        if (g_state.paused) ApplyPauseState();
+        if (g_recording.load()) RecToggle(REC_SRC_CHORD);
+        g_capsStateFn = FakeCapsLocked;
+        s_fakeCapsLock = FALSE;
+        WatchTick();                            /* 第一拍：建立 CapsLock 基线 */
+        RecToggle(REC_SRC_TRAY);                 /* 开一份日志，看有没有写告警 */
+        WCHAR logA[MAX_PATH];
+        wcscpy_s(logA, MAX_PATH, g_logPath);
+
+        /* ① 反着按：先按住 J、再按 Caps（我们的放行路径），系统随后真的切了状态。
+           必须走 Sim 而不是 Key：反着按的判定要过 SysKeyHeld 那道交叉校验
+           （"系统也觉得 J 还按着"），只有 Sim 会把它同步进测试的系统表。 */
+        Sim('J', TRUE); Pump(5);
+        Sim(CLI_CAPS, TRUE); Pump(5);
+        Sim(CLI_CAPS, FALSE); Pump(5);
+        Sim('J', FALSE); Pump(5);
+        s_fakeCapsLock = TRUE;
+        WatchTick();
+        CHECK(!LogHasIn(logA, "疑似映射"), "AO: 反着按之后的 CapsLock 切换不写告警");
+        CHECK(g_balloonPath[0] == 0, "AO: 反着按不弹气泡");
+
+        /* ② 正常和弦首键（Caps 被我们吞掉），状态却仍然变了 = 真异常 */
+        Sim(CLI_CAPS, TRUE); Pump(5);
+        Sim(CLI_CAPS, FALSE); Pump(5);
+        s_fakeCapsLock = FALSE;
+        WatchTick();
+        CHECK(LogHasIn(logA, "疑似映射异常"), "AO: Caps 被吞掉却仍被切换 -> 记为异常");
+
+        RecToggle(REC_SRC_TRAY);
+        g_capsStateFn = NULL;
+        CHECK(!g_recording.load(), "AO: 收尾 —— 记录已关闭");
+    }
+
+    /* ---- 场景AP：日志文件名与行首日期 ----
+       未开始记录时的告警原先落在兜底的 `CapsEnhance.log`：不带日期，跨几天的
+       告警堆在一个文件里，行首又只有时分秒 —— 事后判断不了"这是哪一天的几点"。
+       现在按本地日期一天一个文件、行首带完整日期；会话日志仍是
+       `CapsEnhance-<YYYYMMDD>-<HHMMSS>.log`，两种名字必须一眼分得开（
+       logsmoke 靠 `CapsEnhance-*.log` 找会话日志，名字撞了就会去验错文件）。 */
+    {
+        SYSTEMTIME st; memset(&st, 0, sizeof(st));
+        st.wYear = 2026; st.wMonth = 3; st.wDay = 7;
+        st.wHour = 8;    st.wMinute = 9; st.wSecond = 10;
+
+        WCHAR bg[MAX_PATH], sess[MAX_PATH];
+        log_bg_name(bg, MAX_PATH, L"D:\\x\\log", &st);
+        CHECK(wcscmp(bg, L"D:\\x\\log\\CapsEnhanceBackground-20260307.log") == 0,
+              "AP: 背景日志按本地日期一天一个文件");
+        CHECK(wcsncmp(bg + 9 /* 跳过 "D:\\x\\log\\" */, L"CapsEnhance-", 12) != 0,
+              "AP: 背景日志名不是会话日志的形状（不会被 CapsEnhance-*.log 认错）");
+
+        log_sess_name(sess, MAX_PATH, L"D:\\x\\log", &st, 0);
+        CHECK(wcscmp(sess, L"D:\\x\\log\\CapsEnhance-20260307-080910.log") == 0,
+              "AP: 会话日志名是 <日期>-<时分秒>");
+        log_sess_name(sess, MAX_PATH, L"D:\\x\\log", &st, 3);
+        CHECK(wcscmp(sess, L"D:\\x\\log\\CapsEnhance-20260307-080910-3.log") == 0,
+              "AP: 同一秒里再开记录带序号，不盖掉上一份");
+
+        /* 行首日期：真写一行、再读回来判形状 */
+        if (g_state.paused) ApplyPauseState();
+        if (g_recording.load()) RecToggle(REC_SRC_CHORD);
+        RecToggle(REC_SRC_TRAY);
+        CapLog("AP 行首日期标记");
+        WCHAR logA[MAX_PATH];
+        wcscpy_s(logA, MAX_PATH, g_logPath);
+        char head[64];
+        BOOL hasLine = LogLineWith(logA, "AP 行首日期标记", head, sizeof(head));
+        CHECK(hasLine && IsDatePrefix(head), "AP: 日志行首是完整日期 <YYYY-MM-DD> <时:分:秒.毫秒>");
+        RecToggle(REC_SRC_TRAY);
+        CHECK(!g_recording.load(), "AP: 收尾 —— 记录已关闭");
     }
 
     TfSummary(fails);

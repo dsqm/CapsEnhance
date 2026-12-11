@@ -1667,7 +1667,15 @@ void NavProbe(void) {
        UTF-8 缓冲区按最坏情况给（BMP 最多 3 字节/字符）：原来固定 3000 字节
        且不检查返回值 —— 内容含中文时转换会失败，utf 保持未初始化就被当
        字符串打印，等于把栈上的残留内容写进日志。 */
-    CapLog("%S focus=0x%p class=[%S] textOK=%d", title, (void*)focus, cls, textOK);
+    /* 窗口标题 / 类名必须转 UTF-8 再用 %s 打：`%S` 走 CRT 的窄字符转换
+       （默认 "C" locale 只认 ASCII），标题里有中文时整行会截在半路。 */
+    {
+        char t8[128 * 3 + 1], c8[96 * 3 + 1];
+        t8[0] = c8[0] = 0;
+        WideCharToMultiByte(CP_UTF8, 0, title, -1, t8, (int)sizeof(t8), NULL, NULL);
+        WideCharToMultiByte(CP_UTF8, 0, cls,   -1, c8, (int)sizeof(c8), NULL, NULL);
+        CapLog("title=[%s] focus=0x%p class=[%s] textOK=%d", t8, (void*)focus, c8, textOK);
+    }
     char utf[2800 * 3 + 1];
     int un = WideCharToMultiByte(CP_UTF8, 0, rep, -1, utf, (int)sizeof(utf), NULL, NULL);
     if (un > 0) CapLog("%s", utf);

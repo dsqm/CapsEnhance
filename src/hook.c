@@ -4,6 +4,59 @@
 HHOOK g_hook = NULL;
 GlobalState g_state;
 
+/* 「最近一次看到输入」的时刻（GetTickCount64），**键盘与鼠标分开记**。
+   用途只有一个：让 main.c 的看门狗拿它跟系统级的 **GetLastInputInfo** 比 ——
+   系统说刚有输入、我们却什么都没看到，就说明输入从我们旁边过去了（钩子已被
+   系统静默摘除，或被 UIPI 挡在提权窗口之外）。那正是"莫名其妙映射失效"的
+   第一现场，而这两种情况本程序原先**完全无从得知**（没有异常、没有日志）。
+
+   为什么必须有"键盘 / 鼠标"两份：只记一份合并时间的话，鼠标一动就把时间刷新了，
+   于是"键盘钩子瞎了"永远看不出来 —— 而那恰恰是最常见的失效（映射就是键盘）。
+   两个钩子是两次独立的 SetWindowsHookEx，可以一个被摘、另一个还活着。
+
+   事件计数（`s_keyEvents` / `s_mouseEvents`）是第二道证据：某段时间里系统说有
+   输入、而"键盘钩子事件数"一直不涨，就说明按键根本没进来，比看时间更硬。
+
+   口径必须与 GetLastInputInfo 一致，所以：
+     · **注入的**、以及我们会提前放行的输入也照记（GetLastInputInfo 同样算它们）；
+     · 鼠标的每一次移动也记（GetLastInputInfo 把移动算作输入）。为此这里只用
+       GetTickCount64 —— 它读的是 KUSER_SHARED_DATA，不是系统调用，和本文件
+       反复强调的"鼠标热路径上不要做系统查询"（见 LowLevelMouseProc 的说明）
+       并不冲突。
+   读写都在主线程（钩子回调与看门狗定时器同在主线程），所以不需要 atomic。 */
+static ULONGLONG s_lastKeyTick   = 0;
+static ULONGLONG s_lastMouseTick = 0;
+static LONGLONG  s_keyEvents     = 0;
+static LONGLONG  s_mouseEvents   = 0;
+/* 「物理按键」单算一份，**不含我们自己的注入**。
+   为什么必须分开：`s_keyEvents` 要把注入算进去才能跟 GetLastInputInfo 同口径，
+   但它涨了并不等于"用户按的键进来了" —— 我们自己注入的方向键也会让它涨。
+   于是"虚拟机把键盘抓走、物理键一个都进不来"与"钩子好得很"在旧计数上长得一样。
+   物理计数是 0（或长期不涨）才是"键根本没进来"的硬证据。 */
+static LONGLONG  s_keyPhysEvents = 0;
+static ULONGLONG s_lastPhysKeyTick = 0;
+/* 最近一次**物理** Caps 按下的时刻。CapsLock 变了而这个不在 3 秒内 = 那一下不是
+   用户按的 Caps（虚拟机 / 远程桌面进出会同步宿主机锁定键状态），不该算"映射失效"。 */
+static ULONGLONG s_lastPhysCapsDown = 0;
+ULONGLONG HookLastKeyTick(void)   { return s_lastKeyTick; }
+ULONGLONG HookLastMouseTick(void) { return s_lastMouseTick; }
+LONGLONG  HookKeyEventCount(void)   { return s_keyEvents; }
+LONGLONG  HookMouseEventCount(void) { return s_mouseEvents; }
+LONGLONG  HookKeyPhysCount(void)    { return s_keyPhysEvents; }
+ULONGLONG HookLastPhysKeyTick(void) { return s_lastPhysKeyTick; }
+ULONGLONG HookLastPhysCapsDown(void) { return s_lastPhysCapsDown; }
+
+/* 宽字符串 -> UTF-8，只给日志用。
+   **日志里不能用 `%S` / `%ls` 打宽字符串**：那走的是 CRT 的窄字符转换（默认
+   "C" locale 只认 ASCII），进程名里带中文或全角括号时，`_s` 变体会把整行清空
+   （于是日志里只剩一个 `!! `），`vfprintf` 变体会截在半路。实测吃过这个亏。 */
+static void HookW2U8(const WCHAR* s, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (!s || !s[0]) return;
+    WideCharToMultiByte(CP_UTF8, 0, s, -1, out, (int)cap, NULL, NULL);
+}
+
 /* C（CapsLock）实时状态：键盘钩子回调写，鼠标钩子回调与窗口消息处理读
    —— 三者都在主线程上串行（见 cap.h 的 volatile 分界说明）。
    修饰模式（增强/选区）的按住位图不在这里 —— 它在 keymap.c 的模式表里，
@@ -325,11 +378,23 @@ static BOOL IsInjected(const KBDLLHOOKSTRUCT *p) {
 /* 底层键盘钩子过程 */
 LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION) {
+        s_lastKeyTick = GetTickCount64();      /* 看门狗判存活用，必须在任何早退之前 */
+        s_keyEvents++;
         KBDLLHOOKSTRUCT *p = (KBDLLHOOKSTRUCT*)lParam;
-        if (IsInjected(p)) return CallNextHookEx(g_hook, nCode, wParam, lParam);
-
         BOOL down = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
         int  vk   = (int)p->vkCode;
+        if (!IsInjected(p)) {                  /* 物理按键单算一份，见 s_keyPhysEvents */
+            s_keyPhysEvents++;
+            s_lastPhysKeyTick = s_lastKeyTick;
+            if (down && vk == CLI_CAPS) s_lastPhysCapsDown = s_lastKeyTick;
+        }
+        if (IsInjected(p)) {
+            /* 注入的 CapsLock（Caps+Tab 这个动作注入的就是它）同样会让系统里的
+               CapsLock 切换一次：记一笔"这次是放行的"，看门狗那条"CapsLock 自切"
+               的判据才不会把这一下当成失效告警（见 main.c 的 CapsPassedNow）。 */
+            if (down && vk == CLI_CAPS) CapsPassedNow();
+            return CallNextHookEx(g_hook, nCode, wParam, lParam);
+        }
 
         /* ---- "按任意键打断持续滚动"（2026-09-11 第二版） ----
            松手不再终止（滚起来就能松手读），所以终止条件改由"用户产生新输入"
@@ -353,6 +418,14 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
                吞过 down"的键，它的 up 仍要吞，否则又是"吞 down / 放 up"的
                不对称。这两条早退路径没有内部处理，记账放在这里最安全。 */
             if (!down && SwallowTake(vk)) return 1;
+            /* 暂停中按 Caps 是"映射怎么突然没反应"最常见的成因之一，而这条
+               路径原先一行日志都没有 —— 事后翻日志只能看到"什么都没有"。
+               只在记录模式下写，且只认按下沿（Caps 不自动重复）。 */
+            if (down && vk == CLI_CAPS) {
+                CapsPassedNow();    /* 放行了：系统里的 CapsLock 会正常切换一次 */
+                if (g_recording.load())
+                    CapLog("  Caps 按下：当前是「暂停映射」状态，不介入（托盘菜单可恢复）");
+            }
             return CallNextHookEx(g_hook, nCode, wParam, lParam);
         }
 
@@ -414,16 +487,20 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 if (AutoDisableHit()) {
                     g_capsSkip = TRUE;
                     AutoDisableNotify(TRUE);
+                    CapsPassedNow();     /* 放行：CapsLock 会按系统原生切换一次 */
                     if (g_recording.load()) {
                         WCHAR pn[64] = L"?";
+                        char pn8[192];
                         ConfigGetProcessName(GetForegroundWindow(), pn, 64);
-                        CapLog("  Caps 不介入：前台程序 %S 命中 [AutoDisable] 名单", pn);
+                        HookW2U8(pn, pn8, sizeof(pn8));   /* 不能用 %S，见 HookW2U8 的说明 */
+                        CapLog("  Caps 不介入：前台程序 %s 命中 [AutoDisable] 名单", pn8);
                     }
                     return CallNextHookEx(g_hook, nCode, wParam, lParam);
                 }
                 AutoDisableNotify(FALSE);
                 if (ChordKeyHeldBeforeCaps()) {
                     g_capsSkip = TRUE;      /* 本次会话完全不介入 */
+                    CapsPassedNow();    /* 放行：CapsLock 会按系统原生切换一次 */
                     if (g_recording.load())
                         CapLog("  Caps 不是和弦的第一个键（已有映射相关键按住），"
                                "本次不介入，CapsLock 保持原功能");
@@ -433,6 +510,19 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 g_downMask = 0;
                 s_capsUsed = FALSE;      /* 新一轮和弦：还没有任何动作发生 */
                 g_probeArmed = FALSE;   /* 新一轮和弦：探测键从"未按过"开始 */
+                CapsSwallowedNow();     /* 记账：这一下 Caps 被我们吞了（见 main.c 的判据①） */
+                /* "钩子确实收到了 Caps、并且我们接管了" —— 这是记录模式里判断
+                   "按键到底有没有进来"的唯一硬证据。没有这一行时，日志里
+                   "Caps+J 没反应"与"用户根本没按"看起来完全一样。
+                   前台进程名一并记下：失效往往**只**发生在某个程序里
+                   （提权窗口就是典型，见 main.c 的看门狗说明）。 */
+                if (g_recording.load()) {
+                    WCHAR pn[64] = L"?";
+                    char pn8[192];
+                    ConfigGetProcessName(GetForegroundWindow(), pn, 64);
+                    HookW2U8(pn, pn8, sizeof(pn8));   /* 不能用 %S，见 HookW2U8 的说明 */
+                    CapLog("  Caps 按下：介入和弦（前台=%s）", pn8);
+                }
                 /* Hyper 透传（HyperPassthrough，默认关）**不在这里按三键** ——
                    它是懒按下：只有真的按下一个未映射键时才按（见下面的分支
                    与 send.c）。所以整个和弦期间滚轮/鼠标都不带修饰键。 */
@@ -442,6 +532,9 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
             if (g_cMod) {
                 g_cMod = FALSE;
                 g_downMask = 0;
+                if (g_recording.load())
+                    CapLog("  Caps 抬起：本次%s", s_capsUsed ? "触发过动作"
+                                                             : "没有触发动作（按单击处理）");
                 /* 单击 Caps：本次会话没触发过任何动作 -> 强制切输入法。
                    放在最前面：DragEnd / 打断那些是收尾动作，不影响判定。
                    （"反着按"与"命中 [AutoDisable]"那两条路在 down 时就已放行，
@@ -617,6 +710,8 @@ static HHOOK g_mouseHook = NULL;
 
 static LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode != HC_ACTION) return CallNextHookEx(g_mouseHook, nCode, wParam, lParam);
+    s_lastMouseTick = GetTickCount64();     /* 看门狗判"输入是否从我们旁边过去了"，见文件头 */
+    s_mouseEvents++;
     const MSLLHOOKSTRUCT* m = (const MSLLHOOKSTRUCT*)lParam;
     /* 自己注入的事件一律放行：既不能让它们再触发一次逻辑，也不能让它们
        "打断持续滚动"（放大/持续滚动都在注入滚轮）。 */

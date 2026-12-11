@@ -21,6 +21,11 @@ HWND g_mainWnd = NULL;
 static HMENU g_menu;
 static NOTIFYICONDATAW g_nid;
 static BOOL  g_quit = FALSE;
+/* 弹出托盘菜单**之前**的前台窗口。
+   为什么要存：从菜单里开记录时，SetForegroundWindow + 菜单已经把前台变成了
+   本程序，此刻再问 GetForegroundWindow 拿到的是"我们自己的菜单"——而用户真正
+   在用的、出了问题的那个程序就丢了。菜单弹出前抓一次，写进开场快照。 */
+static HWND  g_menuFg = NULL;
 
 /* 和弦引擎状态（仅主线程）：开火快照与"本动作已发送次数"。
    实际发送由 act.c 的工作线程执行，快照随 ActJob 一起投递过去。
@@ -60,11 +65,17 @@ static BOOL CALLBACK LogCsInit(PINIT_ONCE o, PVOID p, PVOID* c) {
    （此前 REC START 会被追加到上一次、甚至轮转过一半的旧文件里）。
    一次记录 = 一个 CapsEnhance-<YYYYMMDD>-<HHMMSS>.log，开记录那一刻就是
    文件第一行，不存在"不知道从哪儿读起"的问题。
-   还没开始记录时写的零星日志（降权桥子进程等）落在兜底的
-   CapsEnhance.log 里，不至于把文件散得完全找不着。 */
+
+   还没开始记录时写的零星日志（看门狗判定失效的告警、降权桥子进程的
+   `[桥]` 行等）按**本地日期**分开：CapsEnhanceBackground-<YYYYMMDD>.log，
+   一天一个文件 —— 文件名就写着哪一天，不必从行首的时分秒去猜跨了几夜。
+   前缀刻意不叫 `CapsEnhance-<日期>`：那是会话日志的形状，两种名字必须一眼
+   分得开（也免得测试里 `CapsEnhance-*.log` 这类会话匹配把它认错）。
+   行首一律是完整的 `<YYYY-MM-DD> <HH:MM:SS.mmm>`：会话日志靠文件名带日期，
+   背景日志靠行首，两种日志粘在一起也分得清先后。 */
 #define LOG_SUBDIR       L"log"
-#define LOG_FALLBACK     L"CapsEnhance.log"
-#define LOG_SESSION_ENV  L"CAPSENHANCE_LOG"   /* 传给降权桥子进程：写哪个文件 */
+#define LOG_SESS_PREFIX  L"CapsEnhance-"
+#define LOG_BG_PREFIX    L"CapsEnhanceBackground-"
 
 static WCHAR g_logPath[MAX_PATH] = { 0 };   /* 当前会话日志（绝对路径，空=未开始） */
 
@@ -82,13 +93,41 @@ static void log_dir(WCHAR* out, size_t cap) {
         _snwprintf_s(out, cap, _TRUNCATE, L"%s", wexe);
 }
 
+/* 会话日志名：<dir>\CapsEnhance-<YYYYMMDD>-<HHMMSS>[-序号].log。
+   单独抽成函数只为一个理由：测试要能直接断言文件名（test_chord.c include 了
+   本文件），否则"按日期命名"这条只能靠肉眼。 */
+static void log_sess_name(WCHAR* out, size_t cap, const WCHAR* dir,
+                          const SYSTEMTIME* st, int seq) {
+    if (seq == 0)
+        _snwprintf_s(out, cap, _TRUNCATE,
+                     L"%s\\%s%04d%02d%02d-%02d%02d%02d.log",
+                     dir, LOG_SESS_PREFIX, st->wYear, st->wMonth, st->wDay,
+                     st->wHour, st->wMinute, st->wSecond);
+    else
+        _snwprintf_s(out, cap, _TRUNCATE,
+                     L"%s\\%s%04d%02d%02d-%02d%02d%02d-%d.log",
+                     dir, LOG_SESS_PREFIX, st->wYear, st->wMonth, st->wDay,
+                     st->wHour, st->wMinute, st->wSecond, seq);
+}
+
+/* 未开始记录期间的告警日志名：<dir>\CapsEnhanceBackground-<YYYYMMDD>.log。 */
+static void log_bg_name(WCHAR* out, size_t cap, const WCHAR* dir,
+                        const SYSTEMTIME* st) {
+    _snwprintf_s(out, cap, _TRUNCATE, L"%s\\%s%04d%02d%02d.log",
+                 dir, LOG_BG_PREFIX, st->wYear, st->wMonth, st->wDay);
+}
+
 /* 当前该往哪个文件写。g_logPath 由主线程在 LogNewSession 里写、写日志的
    线程在这里读，所以两边都进 g_logcs —— 光看这段代码很容易以为它是"只主线程
-   访问"，但 CapLog 在任何线程都可能被调到。 */
+   访问"，但 CapLog 在任何线程都可能被调到。
+   未开始记录时按**写这一行的时刻**取背景日志名，不缓存：跨零点后自然落到
+   新一天的文件里，而背景日志一天也就几条，多一次 GetLocalTime 不值得为此
+   维护"缓存是否过期"的状态。 */
 static void log_path(WCHAR* out, size_t cap) {
     if (g_logPath[0]) { _snwprintf_s(out, cap, _TRUNCATE, L"%s", g_logPath); return; }
     WCHAR dir[MAX_PATH]; log_dir(dir, MAX_PATH);
-    _snwprintf_s(out, cap, _TRUNCATE, L"%s\\%s", dir, LOG_FALLBACK);
+    SYSTEMTIME st; GetLocalTime(&st);
+    log_bg_name(out, cap, dir, &st);
 }
 
 /* 开始记录时调用一次：新建一个以本地时间命名的会话日志文件。
@@ -100,24 +139,12 @@ void LogNewSession(void) {
     SYSTEMTIME st; GetLocalTime(&st);
     WCHAR cand[MAX_PATH];
     for (int seq = 0; seq < 100; seq++) {
-        if (seq == 0)
-            _snwprintf_s(cand, MAX_PATH, _TRUNCATE,
-                         L"%s\\CapsEnhance-%04d%02d%02d-%02d%02d%02d.log",
-                         dir, st.wYear, st.wMonth, st.wDay,
-                         st.wHour, st.wMinute, st.wSecond);
-        else
-            _snwprintf_s(cand, MAX_PATH, _TRUNCATE,
-                         L"%s\\CapsEnhance-%04d%02d%02d-%02d%02d%02d-%d.log",
-                         dir, st.wYear, st.wMonth, st.wDay,
-                         st.wHour, st.wMinute, st.wSecond, seq);
+        log_sess_name(cand, MAX_PATH, dir, &st, seq);
         if (GetFileAttributesW(cand) == INVALID_FILE_ATTRIBUTES) break;   /* 没人占用 */
     }
     EnterCriticalSection(&g_logcs);
     wcscpy_s(g_logPath, MAX_PATH, cand);
     LeaveCriticalSection(&g_logcs);
-    /* 降权桥是独立进程，读不到主进程的 g_logPath —— 用环境变量告诉它写哪，
-       它继承主进程的环境（CreateProcessWithTokenW 传 lpEnvironment=NULL）。 */
-    SetEnvironmentVariableW(LOG_SESSION_ENV, cand);
 }
 /* 是否已达上限（只做一次 stat，非常便宜，可以放在写日志的路径上）。
    上限由配置 [General] LogMaxKB 控制，0 = 不限制。 */
@@ -198,12 +225,407 @@ void CapLog(const char* fmt, ...) {
     FILE* f = NULL;
     if (_wfopen_s(&f, wpath, L"a") == 0 && f) {
         SYSTEMTIME st; GetLocalTime(&st);
-        fprintf(f, "%02d:%02d:%02d.%03d  ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+        /* 行首带完整日期：背景日志是一天一个文件、跨天也可能被翻到，光有时分秒
+           永远判断不了"这是哪一天的几点"。会话日志文件名已带日期，多这一截不碍事。 */
+        fprintf(f, "%04d-%02d-%02d %02d:%02d:%02d.%03d  ",
+                st.wYear, st.wMonth, st.wDay,
+                st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
         va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
         fputc('\n', f);
         fclose(f);
     }
     LeaveCriticalSection(&g_logcs);
+}
+
+/* ============ 事件环形缓冲：给"已经发生过"的失效留证据 ============
+   "映射莫名其妙失效"几乎总是发生在**开始记录之前** —— 等反应过来去开记录，
+   第一现场已经过去了（原先连"开记录"这一步都得靠映射自己，钩子一失效就彻底
+   没有日志，见托盘菜单那条注释）。所以真正紧急的判定会当场落进背景日志
+   （RecWarn），而这套环形缓冲补的是"不够紧急、但回头看有用"的那一段：
+   常驻最近 N 条低频状态事件（暂停/恢复、自动屏蔽进出、会话锁定、
+   explorer 重建托盘、重启请求…），开始记录时整段写进日志当"前情"。
+
+   三条约束：
+     · 只在主线程调用（钩子回调、看门狗定时器、菜单与消息处理都在主线程，串行）；
+     · 只放**状态事实**，不放窗口标题/控件文本 —— 它常驻内存，没必要把用户内容
+       留在里面；真正的隐私内容（焦点文本样本）只进会话日志，那是用户主动开的；
+     · 定长数组原地改写，不分配内存、不做 I/O，任何主线程路径都可以直接调。 */
+#define REC_HIST_MAX   96
+/* 单条最多 640 字节：告警行长（含前台进程名 + 两路事件数）大约 400 字节，
+   192 时实测溢出 —— `_s` 变体溢出返回 -1 并把缓冲区清空，日志里就只剩一个
+   时间戳。宁肯多占 40KB BSS，也不要在最需要内容的那一行留下空白。 */
+#define REC_HIST_LINE  640
+static char s_hist[REC_HIST_MAX][REC_HIST_LINE];
+static int  s_histHead  = 0;    /* 下一条写这里（环形） */
+static int  s_histCount = 0;    /* 累计写入条数（可能大于 REC_HIST_MAX） */
+
+static void RecHistAdd(const char* fmt, ...) {
+    char* line = s_hist[s_histHead];
+    SYSTEMTIME st; GetLocalTime(&st);
+    int o = _snprintf_s(line, REC_HIST_LINE, _TRUNCATE, "%02d-%02d %02d:%02d:%02d ",
+                        st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    if (o < 0) o = 0;
+    va_list ap; va_start(ap, fmt);
+    int r = _vsnprintf_s(line + o, (size_t)REC_HIST_LINE - (size_t)o, _TRUNCATE, fmt, ap);
+    va_end(ap);
+    /* 编码失败会把目标缓冲区**清空**（溢出时 `_s` 变体返回 -1，内容可能已被截断）。
+       只在真的什么都不剩时才写兜底，别把截断后仍然有用的前半句也毁掉。 */
+    if (r < 0 && line[o] == 0)
+        strcpy_s(line + o, (size_t)REC_HIST_LINE - (size_t)o, "(格式化失败)");
+    s_histHead = (s_histHead + 1) % REC_HIST_MAX;
+    s_histCount++;
+}
+
+/* 把"前情"按时间顺序写进当前日志（只在 REC START 调一次）。
+   环形缓冲满了以后起点就是下一个要写的位置 —— 顺序仍是从旧到新。 */
+static void RecHistDump(void) {
+    int n = s_histCount < REC_HIST_MAX ? s_histCount : REC_HIST_MAX;
+    if (n <= 0) return;
+    CapLog("===== 开启记录之前的最近 %d 条事件 =====", n);
+    int start = (s_histCount < REC_HIST_MAX) ? 0 : s_histHead;
+    for (int i = 0; i < n; i++)
+        CapLog("%s", s_hist[(start + i) % REC_HIST_MAX]);
+}
+
+/* 只进"前情"的一句话（不落盘）。给那些"值得留一笔、但还不能定性为失效"的观测
+   用 —— 例如"系统有输入而钩子没看到"这类半信半疑的信号：天天往 log\ 里写会变成
+   噪音，写进环形缓冲则只在开记录时被带走。 */
+static void RecNote(const char* fmt, ...) {
+    char msg[REC_HIST_LINE];
+    va_list ap; va_start(ap, fmt);
+    int r = _vsnprintf_s(msg, REC_HIST_LINE, _TRUNCATE, fmt, ap);
+    va_end(ap);
+    if (r < 0 && msg[0] == 0) strcpy_s(msg, sizeof(msg), "(格式化失败)");
+    RecHistAdd("%s", msg);
+}
+
+/* 告警：**不管在不在记录都落盘**。
+   理由就是这套缓冲存在的理由 —— 失效发生在开启记录之前，事后再开记录也补不
+   回来，只有当场写下去才算证据。所以调用点必须极其克制：只放"映射可能已经不
+   工作"级别的确定事件，否则背景日志就成了平时的刷屏文件。
+   记录中这些行落在会话日志里；没在记录时落进当天的 CapsEnhanceBackground-
+   <YYYYMMDD>.log（见日志一节）。
+   参数里**不许带窗口标题 / 控件文本**：这条会绕过"只在记录期间写文件"的约定。 */
+static void RecWarn(const char* fmt, ...) {
+    char msg[REC_HIST_LINE];
+    va_list ap; va_start(ap, fmt);
+    int r = _vsnprintf_s(msg, REC_HIST_LINE, _TRUNCATE, fmt, ap);
+    va_end(ap);
+    if (r < 0 && msg[0] == 0) strcpy_s(msg, sizeof(msg), "(格式化失败：内容超长或含无法转换的宽字符串)");
+    CapLog("!! %s", msg);
+    RecHistAdd("告警: %s", msg);
+}
+
+/* 宽字符串 -> UTF-8。
+   **日志里一律不要用 `%S` / `%ls` 打宽字符串**：那走的是 CRT 的窄字符转换
+   （默认 "C" locale 只认 ASCII）。实测后果：进程名里带全角括号时告警行整行被
+   清空（日志里只剩 `!! `），窗口标题被截在半路 —— 恰好是排查失效最需要的那几行。
+   日志文件是 UTF-8 字节流，先用本函数转好、再用 `%s` 打。 */
+static void W2U8(const WCHAR* w, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (!w || !w[0]) return;
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap, NULL, NULL);
+}
+
+/* 前台窗口所属进程的一句话描述（UTF-8）：`chrome.exe（普通权限）`。
+   只给日志/告警用，所以**只取进程名、不取窗口标题**（标题是用户内容，而告警会
+   落盘）。目标进程的提权状态一并写出来，是因为 UIPI 会整段拦掉"低完整性进程 ->
+   高完整性窗口"的钩子投递与注入 —— 这正是"某些程序里映射就是不生效、也没报错"
+   最常见的原因，先摆在同一行里，免得还要去别处推。 */
+static void FgProcTextA(HWND hwnd, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (!hwnd) { strcpy_s(out, cap, "(没有前台窗口)"); return; }
+    WCHAR name[64] = L"";
+    if (!ConfigGetProcessName(hwnd, name, 64) || !name[0]) {
+        strcpy_s(out, cap, "(拿不到进程名)");
+        return;
+    }
+    const WCHAR* lv = L"权限未知";
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid) {
+        HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (hp) {
+            HANDLE ht = NULL;
+            if (OpenProcessToken(hp, TOKEN_QUERY, &ht)) {
+                TOKEN_ELEVATION te; DWORD sz = 0;
+                if (GetTokenInformation(ht, TokenElevation, &te, sizeof(te), &sz))
+                    lv = te.TokenIsElevated ? L"管理员" : L"普通权限";
+                CloseHandle(ht);
+            }
+            CloseHandle(hp);      /* 受保护进程会在 OpenProcess 就失败 -> 保留"权限未知" */
+        }
+    }
+    WCHAR buf[128];
+    _snwprintf_s(buf, 128, _TRUNCATE, L"%s（%s）", name, lv);
+    W2U8(buf, out, cap);
+}
+
+/* 托盘气泡的定义在下面的"托盘"一节（那里还有一段完整说明）：看门狗的告警要
+   弹气泡，所以先在这里声明 —— 同一个 TU 里 static 函数必须先声明后使用。 */
+void TrayBalloon(const WCHAR* s, const WCHAR* clickPath);
+
+/* 会把键盘**整个抓走**、让低级钩子收不到按键的前台程序（虚拟机 / 远程桌面宿主）。
+   这不是我们的 bug，是 Windows 侧无解的边界：它们用自己的驱动 / 原始输入在钩子链
+   **之前**把键取走再送给 client，宿主上的任何低级钩子（AutoHotkey 之流）同样收不到。
+   实测对照：重装钩子之后 7 秒，键盘事件数依旧是 0（新钩子一样收不到），而鼠标钩子
+   照常在涨 —— 所以不是"钩子被摘除"。
+   这张表只用来**把话说清楚**：命中时不当成"映射失效"告警，否则每进一次虚拟机就误报
+   一次。名字按任务管理器"详细信息"页的映像名比对。 */
+static const char* const kKeyGrabbers[] = {
+    "vmware.exe", "vmplayer.exe", "vmware-vmx.exe",
+    "virtualbox.exe", "virtualboxvm.exe",
+    "mstsc.exe", "vmconnect.exe",          /* 远程桌面 / Hyper-V 连接窗口 */
+    "wfica32.exe", "vncviewer.exe",        /* Citrix / VNC */
+};
+static BOOL FgIsKeyGrabber(void) {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return FALSE;
+    WCHAR name[64] = L"";
+    if (!ConfigGetProcessName(fg, name, 64) || !name[0]) return FALSE;
+    char a[192];
+    W2U8(name, a, sizeof(a));
+    for (size_t i = 0; i < sizeof(kKeyGrabbers) / sizeof(kKeyGrabbers[0]); i++)
+        if (_stricmp(a, kKeyGrabbers[i]) == 0) return TRUE;
+    return FALSE;
+}
+
+/* ============ 钩子存活看门狗 ============
+   **为什么需要**：低级钩子会被系统在回调超时后**静默摘除**，也会被 UIPI 在
+   前台是提权窗口时整段过滤掉。两种情况下本程序都"不知道自己已经失效"：
+   没有异常、没有返回值、没有任何日志 —— 用户看到的就是"莫名其妙映射失效"，
+   而这恰恰是唯一需要日志的时刻（见 docs/DEVELOPMENT.md 的同名条目）。
+
+   两条判据，都不注入、不改任何状态，只是每秒读一次：
+     ① **CapsLock 自己变了**。Caps 是 toggle 键，我们在和弦首键时把它的按下
+        吞掉了，所以"本程序在正常工作"时系统里的 CapsLock 状态**永远不会**变。
+        它一变，就说明那一下 Caps 根本没经过我们 —— 钩子已被摘除/被过滤。
+        这条最硬：它盯的正是用户"按 C 没反应"的那个动作。
+     ② **系统说有输入、我们没看到**。GetLastInputInfo 是会话级的最后输入时刻，
+        我们自己的钩子也在记"最近一次看到输入"。系统那个更新了、我们的没更新，
+        就说明输入从我们旁边过去了 —— 提权窗口、UAC 安全桌面、主线程被卡住
+        超过 LowLevelHooksTimeout 都会这样。这条比 ① 早，但会有误报，所以
+        只写日志、不弹气泡。
+
+   都由 WM_TIMER 驱动（主线程，绝不 Sleep）：主线程一旦离开"等消息"状态，
+   钩子反而会真的被摘掉 —— 这条规矩见 hook.c 顶部。 */
+#define REC_WATCH_TIMER 6            /* 主窗口定时器 id（2=引擎 3=托盘重试 4=帮助 5=窗口信息） */
+#define REC_WATCH_MS    1000
+#define REC_SEEN_MS     2000         /* "刚有输入"的窗口：超过这个时间没输入就不算数 */
+#define REC_WARN_GAP_MS (5 * 60 * 1000)   /* 同一条告警的弹气泡最小间隔 */
+#define REC_SEEN_GAP_MS (10 * 60 * 1000)  /* "输入没看到"的落盘最小间隔（防刷屏） */
+#define REC_BEAT_MS     60000             /* 记录期间的心跳间隔 */
+
+static BOOL      s_capsBaseValid = FALSE;   /* 还没建立基线（启动/解锁后第一拍） */
+static BOOL      s_lastCaps      = FALSE;
+static BOOL      s_sessionLocked = FALSE;   /* 会话锁定/断开期间不判定（锁屏上 CapsLock 会正常切换） */
+static ULONGLONG s_watchStart    = 0;
+static ULONGLONG s_lastCapsWarn  = 0;
+static ULONGLONG s_lastSeenWarn  = 0;
+static int       s_seenMissN     = 0;       /* 累计"输入没看到"的次数（按限流间隔报） */
+static ULONGLONG s_beatTick      = 0;
+static ULONGLONG s_lastTick      = 0;       /* 上一拍看门狗的时刻：用来量**主线程停顿** */
+static int       s_stallN        = 0;       /* 本报告周期内停顿次数 */
+
+/* 「这一次 Caps 是我们放行的」/「是我们吞掉的」——判据①靠这两个时刻说话。
+   ★ 为什么不再用"记账 + 扣账"：账一有偏差就误报，而且**反着按**（先按 J 再按 Caps）
+   是用户最常见的操作失误，那一下 CapsLock 切换本来就是预期的，绝不该弹"映射失效"。
+   直接用事实：钩子里每一次处理 Caps 都会落一个时刻 ——
+     · 放行（反着按 / 暂停 / 自动屏蔽 / 我们注入的 CapsLock）→ s_lastCapsPassed；
+     · 吞掉（正常和弦首键）→ s_lastCapsSwallowed。
+   看门狗看到 CapsLock 变了，就按"最近 3 秒里最后落的是哪一笔"归类：
+     放行过 → 预期，不告警；吞掉过 → **真异常**（吞了还被切）；都没见到 → 外部改了状态。
+   注入的 CapsLock 由 act.c 的工作线程发起，但事件仍回到钩子（主线程）处理，
+   所以这两个时刻只在主线程读写；用 atomic 只是保守。 */
+static std::atomic<ULONGLONG> g_lastCapsPassed{ 0 };
+static std::atomic<ULONGLONG> g_lastCapsSwallowed{ 0 };
+void CapsPassedNow(void)    { g_lastCapsPassed.store(GetTickCount64()); }
+void CapsSwallowedNow(void) { g_lastCapsSwallowed.store(GetTickCount64()); }
+
+/* 「最近 3 秒内」这件事发生过吗。 */
+#define CAPS_RECENT_MS 3000
+static BOOL Recent(ULONGLONG tick, ULONGLONG now) {
+    return tick && now >= tick && (now - tick) <= CAPS_RECENT_MS;
+}
+
+/* CapsLock 的锁定状态。单测替换点：测试里没法真的去切系统 CapsLock
+   （会把跑测试的人键盘锁成大写），所以留一个可替换的读取函数。 */
+static BOOL (*g_capsStateFn)(void) = NULL;
+static BOOL CapsLockedNow(void) {
+    return g_capsStateFn ? g_capsStateFn() : ((GetAsyncKeyState(VK_CAPITAL) & 1) != 0);
+}
+
+/* 会话锁定/解锁时由 WndProc 调用：锁屏期间按键进的是安全桌面，我们的钩子收不到，
+   那时 CapsLock 被切换是**正常**的；解锁后要重新建立基线，否则第一拍就会误报。 */
+static void WatchSessionLock(BOOL locked) {
+    s_sessionLocked = locked;
+    s_capsBaseValid = FALSE;
+    s_lastTick = 0;      /* 别把"锁定期间过去了多久"当成主线程停顿 */
+    RecHistAdd(locked ? "会话锁定/断开（钩子期间收不到输入）" : "会话恢复");
+}
+
+/* tick 距今多少秒（0 = 还没记录过）。日志里到处要用，统一一处。 */
+static ULONGLONG AgeSec(ULONGLONG tick, ULONGLONG now) {
+    if (!tick || tick > now) return 0;
+    return (now - tick) / 1000;
+}
+
+static void WatchTick(void) {
+    ULONGLONG now = GetTickCount64();
+
+    /* ---- ⓪ 主线程停顿：钩子被系统"跳过"的唯一直接原因 ----
+       这一拍本该在上次之后 ~1000ms 到达；晚到多少，就是主线程被占住了多久。
+       超过 LowLevelHooksTimeout（默认 300ms 量级）期间到达的按键会被系统**直接
+       跳过而不补发** —— 表现就是"卡一下，那几下 Caps+J 没反应，然后自己好了"。
+       这正是"短暂失效"的唯一可观测证据，所以每一拍都廉价地量一次。
+       上限 5000ms：再长就是睡眠/锁屏，那不是停顿（WM_POWERBROADCAST 那边会重置）。 */
+    if (s_lastTick) {
+        ULONGLONG gap = now - s_lastTick;
+        if (gap >= 1300 && gap <= 5000) {
+            ULONGLONG stall = gap - 1000;
+            s_stallN++;
+            if (stall >= 1000) {
+                /* ≥1s 的停顿：这期间到达的按键一定被系统跳过了（LowLevelHooksTimeout
+                   是 300ms 量级），足以解释"卡一下、那几下没反应、然后自己好了"。
+                   很少见，值得直接落盘 —— 一闪而过的失效最怕的就是没留下痕迹。 */
+                RecWarn("主线程停顿 %llu ms（期间到达的按键会被系统跳过 = 那几下映射没反应）",
+                        (unsigned long long)stall);
+            } else if (stall >= 300) {          /* 够得上"系统可能跳过钩子"的量级 */
+                RecNote("主线程停顿 %llu ms（定时器晚到；这段时间到达的按键会被系统跳过）",
+                        (unsigned long long)stall);
+            }
+        }
+    }
+    s_lastTick = now;
+
+    /* ---- ① CapsLock 自己变了：按"这一次 Caps 我们放行还是吞掉"归类 ---- */
+    BOOL caps = CapsLockedNow();
+    if (!s_capsBaseValid) {
+        s_lastCaps = caps;
+        s_capsBaseValid = TRUE;
+    } else if (caps != s_lastCaps) {
+        s_lastCaps = caps;
+        ULONGLONG passed    = g_lastCapsPassed.load();
+        ULONGLONG swallowed = g_lastCapsSwallowed.load();
+        /* 两笔都"近"时以更晚的一笔为准：先吞后放（松开重按）不能算吞。 */
+        BOOL wasPassed    = Recent(passed, now) && passed >= swallowed;
+        BOOL wasSwallowed = Recent(swallowed, now) && swallowed > passed;
+        BOOL quietState   = g_state.paused || HookAutoDisabled() || s_sessionLocked;
+        if (wasPassed || quietState) {
+            /* **预期**：这一次 Caps 本来就该放行 —— 反着按（先按 J/Alt 再按 Caps）、
+               暂停、自动屏蔽，或我们自己注入的 Caps+Tab。CapsLock 跟着切换是正常行为，
+               绝不能弹"映射失效"（这是最容易误伤的一类：用户按错顺序就会碰上）。 */
+            RecHistAdd("CapsLock 被系统切换（%s，属预期）",
+                       quietState ? (g_state.paused ? "暂停映射中"
+                                     : (s_sessionLocked ? "会话锁定中" : "自动屏蔽中"))
+                                  : "本次 Caps 由我们放行（反着按 / 注入的 Caps+Tab）");
+        } else if (wasSwallowed) {
+            /* ★ 真异常：我们明明**吞掉**了 Caps，系统还是切了。说明"吞"没生效，
+               或者下游还有别的钩子/工具又把这一下做成 CapsLock。 */
+            char fg[192];
+            FgProcTextA(GetForegroundWindow(), fg, sizeof(fg));
+            RecWarn("疑似映射异常：Caps 已被本程序吞掉，CapsLock 却仍被切换（前台=%s "
+                    "物理键=%lld 累计/最后 %llu 秒前 本周期主线程停顿 %d 次）",
+                    fg, (long long)HookKeyPhysCount(), AgeSec(HookLastPhysKeyTick(), now), s_stallN);
+            s_stallN = 0;
+            if (!s_lastCapsWarn || now - s_lastCapsWarn >= REC_WARN_GAP_MS) {
+                s_lastCapsWarn = now;
+                TrayBalloon(L"映射工作异常：Caps 已被拦截但 CapsLock 仍被切换。"
+                            L"若发现按键被当成大写，可在托盘菜单「重启程序」恢复。", NULL);
+            }
+        } else if (!GetForegroundWindow()) {
+            /* 没有前台窗口 = 输入多半在**另一个桌面**（锁屏 / UAC 安全桌面）：
+               那里的 Caps 本来就不经过我们。会话通知本已覆盖锁屏（s_sessionLocked），
+               但 UAC 安全桌面不发通知 —— 这一档降级成"只记不告警"，避免在完全
+               无关的场景里弹一条"映射疑似失效"。 */
+            RecHistAdd("CapsLock 被切换（没有前台窗口：锁屏 / UAC 安全桌面之类，不判为失效）");
+        } else {
+            char fg[192];
+            FgProcTextA(GetForegroundWindow(), fg, sizeof(fg));
+            /* 近 3 秒**根本没见到 Caps**（放行/吞掉都没有）：这次切换不是我们没接管，
+               而是**外部把状态改了** —— 虚拟机 / 远程桌面进出会同步宿主机的锁定键状态，
+               别的键盘/输入工具也可能。不弹气泡：每进出一次虚拟机就报一次"映射失效"
+               只会误导。 */
+            RecNote("CapsLock 被外部改了状态（近 3 秒没有 Caps 经过本程序；虚拟机/远程桌面"
+                    "进出会同步锁定键）前台=%s 物理键=%lld 累计/最后 %llu 秒前",
+                    fg, (long long)HookKeyPhysCount(), AgeSec(HookLastPhysKeyTick(), now));
+        }
+    }
+
+    /* ---- ② 系统说有输入、两个钩子都静默 ----
+       为什么要求**两个都静默**：鼠标一动就会刷新系统那个"最后输入时间"，只比一个
+       合并值的话，"键盘钩子瞎了"永远看不出来 —— 而映射恰恰是键盘。
+       反过来，两边都没看到、系统却刚有输入，那批输入就一定是从两个钩子旁边过去的
+       （钩子被摘除 / 被 UIPI 过滤 / 主线程被卡住）。
+       留 4s 余量：1s 一拍，太紧会把"恰好这一拍两边都空"当成失效。
+       鼠标钩子没装上时不做这一条：我们本来就看不到鼠标，那不是失效。 */
+    if (!s_sessionLocked && g_hook && HookMouseAvailable()) {
+        LASTINPUTINFO li;
+        memset(&li, 0, sizeof(li));
+        li.cbSize = sizeof(li);
+        if (GetLastInputInfo(&li)) {
+            DWORD now32  = (DWORD)now;          /* 与 dwTime 同一套 32 位计数，相减对回绕安全 */
+            DWORD inAge  = now32 - li.dwTime;   /* 系统：多久以前有过输入 */
+            ULONGLONG kt = HookLastKeyTick()   ? HookLastKeyTick()   : s_watchStart;
+            ULONGLONG mt = HookLastMouseTick() ? HookLastMouseTick() : s_watchStart;
+            DWORD keyAge = now32 - (DWORD)kt;   /* 键盘钩子：多久以前看到过输入 */
+            DWORD mouAge = now32 - (DWORD)mt;   /* 鼠标钩子：多久以前看到过输入 */
+            if (now - s_watchStart > 5000 && inAge <= REC_SEEN_MS &&
+                keyAge > REC_SEEN_MS * 2 && mouAge > REC_SEEN_MS * 2) {
+                s_seenMissN++;
+                if (!s_lastSeenWarn || now - s_lastSeenWarn >= REC_SEEN_GAP_MS) {
+                    char fg[192];
+                    FgProcTextA(GetForegroundWindow(), fg, sizeof(fg));
+                    ULONGLONG physAge = AgeSec(HookLastPhysKeyTick(), now);
+                    s_lastSeenWarn = now;
+                    /* 定性分三档：
+                       ① 前台是虚拟机/远程桌面宿主 -> **键盘被它抓走**，这是已知边界，
+                          写清楚就行，不算失效（否则每进一次虚拟机就告警一次）；
+                       ② 物理键一直是 0（用户没按过键也说不清，但系统说有输入）-> 硬证据，落盘；
+                       ③ 其余（触摸板 / 笔 / 提权窗口 / 只看到我们自己的注入）-> 只进前情。 */
+                    if (FgIsKeyGrabber() && (HookLastPhysKeyTick() == 0 || physAge >= 10)) {
+                        RecNote("前台=%s 是虚拟机 / 远程桌面宿主：键盘输入被它抓走，映射在它"
+                                "里面不会生效（Windows 侧无解边界；鼠标与注入不受影响）"
+                                " 物理键=%lld 累计/最后 %llu 秒前",
+                                fg, (long long)HookKeyPhysCount(), physAge);
+                    } else if (HookKeyPhysCount() == 0) {
+                        RecWarn("键盘钩子自启动以来一个**物理**按键都没收到（只有可能看到我们自己的"
+                                "注入）：前台=%s 键鼠=%llu/%llu 秒前 系统最后一次输入=%llu 秒前"
+                                "（映射完全没在生效）",
+                                fg, (unsigned long long)(keyAge / 1000),
+                                (unsigned long long)(mouAge / 1000),
+                                (unsigned long long)(inAge / 1000));
+                    } else {
+                        RecNote("输入没被钩子看到：前台=%s 键鼠=%llu/%llu 秒前 事件数=%lld/%lld"
+                                "（物理 %lld）系统最后一次输入=%llu 秒前 命中 %d 次（本周期）",
+                                fg, (unsigned long long)(keyAge / 1000),
+                                (unsigned long long)(mouAge / 1000),
+                                (long long)HookKeyEventCount(), (long long)HookMouseEventCount(),
+                                (long long)HookKeyPhysCount(),
+                                (unsigned long long)(inAge / 1000), s_seenMissN);
+                    }
+                    s_seenMissN = 0;
+                }
+            }
+        }
+    }
+
+    /* ---- ③ 记录期间的心跳：给"日志断在哪儿"一个锚点 ---- */
+    if (g_recording.load() && now - s_beatTick >= REC_BEAT_MS) {
+        s_beatTick = now;
+        char fg[192];
+        FgProcTextA(GetForegroundWindow(), fg, sizeof(fg));
+        CapLog("心跳: 键盘=%llu 秒前/累计 %lld 事件（物理 %lld） 鼠标=%llu 秒前/累计 %lld 事件 "
+               "CapsLock=%d 暂停=%d 自动屏蔽=%d 主线程停顿=%d 次 前台=%s",
+               AgeSec(HookLastKeyTick(), now), (long long)HookKeyEventCount(),
+               (long long)HookKeyPhysCount(),
+               AgeSec(HookLastMouseTick(), now), (long long)HookMouseEventCount(),
+               (int)CapsLockedNow(),
+               (int)g_state.paused, (int)HookAutoDisabled(), s_stallN, fg);
+        s_stallN = 0;
+    }
 }
 
 /* ============ 和弦引擎（仅主线程访问） ============ */
@@ -321,6 +743,7 @@ static HICON LoadAppIcon(BOOL wantSmall) {
 #define IDM_RESTART  4
 #define IDM_FOLDER   5   /* 程序文件夹：打开本 exe 所在目录（见 TrayShowMenu 的分支） */
 #define IDM_UNPINALL 6   /* 取消全部置顶：Caps+T 钉住的窗口一次性全放（见 pin.c） */
+#define IDM_RECORD   7   /* 记录日志开关：与 C+` 同一实现，但不经过键盘钩子（见 RecToggle） */
 /* 设置程序：**独立 exe**，与本 exe 同目录。
    为什么不把设置界面做进本体：本体是托盘常驻程序，它的主线程是键盘钩子的
    宿主 —— 任何模态窗口/重活都会把钩子拖住（见 act.c 文件头）。设置界面要跑
@@ -353,9 +776,15 @@ void RecBeep(BOOL start) {
 
 #ifndef CAPS_NO_TRAY_MENU
 static void SetMenuPauseText(void);
+static void SetMenuRecordText(void);
 #endif
 static void ResetEngine(void);   /* 前向声明（定义在下方，TrayShowMenu 先调用） */
 static void DoRestart(void);     /* 前向声明（定义在下方，TrayShowMenu 先调用） */
+/* 记录日志的开关（定义在下方）。C+` 与托盘菜单是**同一个实现**：见 RecToggle
+   的说明 —— 钩子失效时那条快捷键自己也没了，托盘菜单是唯一还能用的入口。 */
+#define REC_SRC_CHORD 0          /* 由 C+` 触发（钩子投递 WM_PROBE） */
+#define REC_SRC_TRAY  1          /* 由托盘菜单触发（不经过钩子） */
+void RecToggle(int src);
 /* 切换"暂停映射"要做的全部事情（托盘菜单调用；也供单测直接调用）。
    抽成函数是为了能被验证：**暂停必须停掉持续滚动**，否则暂停期间钩子整段被
    跳过（连"按任意键打断"都收不到），那个滚动就成了没人能停的东西。 */
@@ -395,7 +824,7 @@ static void TrayCurrentHint(void) {
     if (g_state.paused)
         TrayHint(L"已暂停（CapsLock 恢复原功能）");
     else if (g_recording.load())
-        TrayHint(L"正在记录日志（C+\x60 结束）");
+        TrayHint(L"正在记录日志（C+\x60 或托盘菜单结束）");   /* 两个入口都要说清，失效时只有后者可用 */
     else if (HookAutoDisabled())
         TrayHint(L"已自动屏蔽（前台程序在名单内）");
     else
@@ -467,12 +896,13 @@ static void TrayRetryTick(void) {
         TrayStopRetry();
         CapLog("托盘：图标在第 %d 次重试后添加成功（首次添加时任务栏未就绪）",
                s_trayRetryN);
+        RecHistAdd("托盘图标在第 %d 次重试后添加成功（自启时任务栏还没就绪）", s_trayRetryN);
         return;
     }
     if (s_trayRetryN >= TRAY_RETRY_MAX) {
         TrayStopRetry();
-        CapLog("托盘：图标连续 %d 次添加失败（约 %d 秒），停止重试 —— 任务栏一直不可用",
-               s_trayRetryN, TRAY_RETRY_MAX * TRAY_RETRY_MS / 1000);
+        RecWarn("托盘：图标连续 %d 次添加失败（约 %d 秒），停止重试 —— 任务栏一直不可用",
+                s_trayRetryN, TRAY_RETRY_MAX * TRAY_RETRY_MS / 1000);
     }
 }
 /* 图标（重）建：成功就顺带重建完整提示并停掉可能正在跑的重试 */
@@ -550,7 +980,11 @@ static void TrayShowMenu(void) {
     if (!g_menu) return;                 /* 菜单创建失败时不要拿 NULL 去用 */
     POINT pt;
     GetCursorPos(&pt);
+    /* 记录"菜单弹出前"的前台窗口：从菜单开记录时，它才是最该被记下来的那个
+       程序（SetForegroundWindow 之后前台就变成我们自己了，见 g_menuFg）。 */
+    g_menuFg = GetForegroundWindow();
     SetMenuPauseText();
+    SetMenuRecordText();
     /* 「取消全部置顶」只在真有窗口钉着时可点：菜单是常驻的一份，
        enable 状态每次弹出前重设（PinCount 读的是置顶线程维护的镜像）。 */
     EnableMenuItem(g_menu, IDM_UNPINALL,
@@ -560,6 +994,10 @@ static void TrayShowMenu(void) {
                              pt.x, pt.y, 0, g_mainWnd, NULL);
     if (cmd == IDM_PAUSE) {
         ApplyPauseState();
+    } else if (cmd == IDM_RECORD) {
+        /* 「记录日志」：与 C+` 同一条实现。这里是**唯一不经过键盘钩子**的记录入口
+           —— 映射失效往往正是钩子失效，那时 C+` 也一起失效（见 RecToggle 的说明）。 */
+        RecToggle(REC_SRC_TRAY);
     } else if (cmd == IDM_UNPINALL) {
         PinUnpinAll();
     } else if (cmd == IDM_SETTINGS) {
@@ -665,6 +1103,18 @@ static void SetMenuPauseText(void) {
     m.dwTypeData = (LPWSTR)(g_state.paused ? L"恢复映射" : L"暂停映射");
     SetMenuItemInfoW(g_menu, IDM_PAUSE, FALSE, &m);
 }
+/* 「记录日志」的勾选状态。用**勾选**而不是改文案：文案一旦在"记录日志 /
+   停止记录日志"之间跳，用户点之前就得先读懂当前是哪种状态；勾选是"当前开着"
+   这个事实本身，和菜单里其它项读起来一致。
+   顺带把快捷键写进文案里 —— 托盘菜单是发现"还有 C+` 这条路"的地方。 */
+static void SetMenuRecordText(void) {
+    MENUITEMINFOW m;
+    memset(&m, 0, sizeof(m));
+    m.cbSize = sizeof(m);
+    m.fMask = MIIM_STATE;
+    m.fState = g_recording.load() ? MFS_CHECKED : MFS_UNCHECKED;
+    SetMenuItemInfoW(g_menu, IDM_RECORD, FALSE, &m);
+}
 #endif /* CAPS_NO_TRAY_MENU（整条托盘菜单链在此收口） */
 
 /* 切换暂停 / 恢复。菜单项与单测都走这一条。 */
@@ -686,6 +1136,10 @@ void ApplyPauseState(void) {
     ActAutoScrollStop();
     if (!g_state.paused) TrayHint(L"正在映射");
     else TrayHint(L"已暂停（CapsLock 恢复原功能）");
+    /* 进"前情"：暂停是**最容易忘掉**的那个状态（托盘提示要悬停才看得见），
+       而它让映射彻底不介入 —— 与"钩子失效"在用户眼里是同一个症状。 */
+    RecHistAdd(g_state.paused ? "暂停映射（映射不再介入，CapsLock 恢复原功能）"
+                              : "恢复映射");
 }
 
 /* ============ 窗口过程 ============ */
@@ -721,6 +1175,7 @@ static void ResetEngine(void) {
    清键盘 = 对可能注入过的修饰键补"抬起"，消除目标程序里的卡键；
    钩子 / 和弦引擎 / 修饰门闩随进程重启全部回到干净初态。 */
 static void DoRestart(void) {
+    RecHistAdd("重启程序（钩子/引擎/键盘状态全部重建）");
     ResetEngine();
     g_btnCount = 0;
     /* 必须先停执行线程并等它收尾：否则它可能正在注入，而 SendClearStuckModifiers
@@ -818,6 +1273,7 @@ static BOOL EnsureSingleInstance(void) {
 #define WTS_REMOTE_DISCONNECT   0x4
 #define WTS_SESSION_LOGOFF      0x6
 #define WTS_SESSION_LOCK        0x7
+#define WTS_SESSION_UNLOCK      0x8
 
 /* 注册会话通知；拿不到就返回 FALSE，退化成"靠下一次 Caps down 自愈"（旧行为）。
    为什么动态取函数、不加 wtsapi32.lib：这条通知只对**钩子宿主**有意义，而导入表
@@ -833,6 +1289,128 @@ static BOOL RegisterSessionNotify(HWND hwnd) {
     return reg(hwnd, 0);            /* NOTIFY_FOR_THIS_SESSION = 0：只关心本会话 */
 }
 
+/* ---------- 记录日志的开关 ----------
+   开场快照：一次记录必须能**独立看懂当时是什么状态**，而不是只留一串"我还活着"
+   的流水。顺序上放在配置之后、焦点探测之前 —— 探测本身要跑几百毫秒。 */
+static void RecLogOpening(int src) {
+    HWND fg = (src == REC_SRC_TRAY) ? g_menuFg : GetForegroundWindow();
+    char fgt[192];
+    FgProcTextA(fg, fgt, sizeof(fgt));
+    CapLog("状态: 暂停=%d 自动屏蔽=%d 鼠标钩子=%d 本进程管理员=%d CapsLock=%d 会话锁定=%d",
+           (int)g_state.paused, (int)HookAutoDisabled(), (int)HookMouseAvailable(),
+           (int)IsRunElevated(), (int)CapsLockedNow(),
+           (int)s_sessionLocked);
+    CapLog("前台(%s) = %s", src == REC_SRC_TRAY ? "开记录那一刻" : "按下 C+` 时", fgt);
+    {
+        ULONGLONG now = GetTickCount64();
+        /* 事件计数是"钩子到底有没有在收"的硬指标：一直是 0 就说明按键根本没进来
+           （钩子没装上 / 被摘除 / 被 UIPI 滤掉），而此时"Caps 没反应"与"映射失效"
+           是同一件事。时间戳单独看没有意义 —— 用户不碰键鼠时它也一直是大的。 */
+        CapLog("钩子: 键盘累计 %lld 事件（物理 %lld，最后看到输入=%llu 秒前），鼠标累计 %lld 事件"
+               "（最后看到=%llu 秒前）",
+               (long long)HookKeyEventCount(), (long long)HookKeyPhysCount(),
+               AgeSec(HookLastKeyTick(), now),
+               (long long)HookMouseEventCount(), AgeSec(HookLastMouseTick(), now));
+    }
+    RecHistDump();      /* 前情：记录开始之前发生过什么 */
+}
+
+/* ---------- 记录日志的开关：**唯一实现**，C+` 与托盘菜单都走这里 ----------
+   为什么必须有一个不经钩子的入口：原先只有 C+` 能开记录，而那条快捷键与全部
+   映射走的是**同一个键盘钩子** —— 钩子被系统摘掉（或被 UIPI 挡在提权窗口外）
+   时，"映射失效"和"开不了记录"同时发生，最需要日志的那一刻恰好没有日志。
+   托盘菜单走的是 Shell_NotifyIcon 的回调，根本不经过钩子。
+
+   src 只影响两件事：日志里写清是谁开的；以及**要不要做焦点探测** ——
+   从托盘开的时候前台是本程序自己的菜单，探它没有意义（改为把"开记录那一刻的
+   前台窗口"写进开场快照，那才是用户真正在用的那个程序）。 */
+void RecToggle(int src) {
+    const char* who = (src == REC_SRC_TRAY) ? "托盘菜单" : "C+`";
+    if (!g_recording.load()) {
+        g_recording.store(true);
+        /* 先开新文件，再写第一行：本次记录的日志从空文件开始 */
+        LogNewSession();
+        CapLog("===== REC START（%s）=====", who);
+        /* 配置值入日志：排查"配置没生效"类问题时一目了然 */
+        CapLog("配置: MaxArrowSteps=%d OverStepCtrl=%d LogMaxKB=%d RunAsAdmin=%d",
+               CfgInt(CFG_MAX_ARROW_STEPS), CfgBool(CFG_OVER_STEP_CTRL) ? 1 : 0,
+               CfgInt(CFG_LOG_MAX_KB), CfgBool(CFG_RUN_AS_ADMIN) ? 1 : 0);
+        {   /* 实际生效的修饰激活键（编译期常量，见 cap.h）：排查按键映射时一眼可见 */
+            WCHAR ek[MODE_KEYS_MAXLEN], sk[MODE_KEYS_MAXLEN];
+            char  eb[MODE_KEYS_MAXLEN * 3], sb[MODE_KEYS_MAXLEN * 3];
+            ModeKeysText(MODE_ENHANCE, ek, MODE_KEYS_MAXLEN);
+            ModeKeysText(MODE_SHIFT,   sk, MODE_KEYS_MAXLEN);
+            WideCharToMultiByte(CP_UTF8, 0, ek, -1, eb, (int)sizeof(eb), NULL, NULL);
+            WideCharToMultiByte(CP_UTF8, 0, sk, -1, sb, (int)sizeof(sb), NULL, NULL);
+            CapLog("按键: 增强=%s 选区=%s（固定值，不读配置） WheelScrollMul=%d "
+                   "AutoScrollInterval=%d AutoScrollFastMs=%d",
+                   eb, sb, CfgInt(CFG_WHEEL_SCROLL_MUL), CfgInt(CFG_AUTOSCROLL_INTERVAL),
+                   CfgInt(CFG_AUTOSCROLL_FAST_MS));
+        }
+        {   /* 持续滚动的两端方向：AutoScrollFastMs 是"最快"，毫秒数必须
+               **小于** AutoScrollInterval（起步）才有提速空间。写反了不会
+               崩（act.c 里 `if (fast > slow) fast = slow`），但提速阶梯会
+               **静默退化成恒定速度** —— 现象只是"再滚一下没变快"，极难
+               自查，所以在诊断日志里明说。 */
+            int slow = CfgInt(CFG_AUTOSCROLL_INTERVAL);
+            int fast = CfgInt(CFG_AUTOSCROLL_FAST_MS);
+            CapLog("自动滚动: 起步=%dms/格 最快=%dms/格 %s", slow, fast,
+                   (fast >= slow) ? "（!! 最快 >= 起步：提速已退化为恒速）" : "");
+        }
+        RecLogOpening(src);
+        s_beatTick = GetTickCount64();      /* 开始计时：第一条心跳在 REC_BEAT_MS 之后 */
+        RecBeep(TRUE);                      /* 开始记录：短促的"注意"音 */
+        /* 托盘提示与托盘菜单共用同一句话：两个入口，同一份事实。 */
+        TrayHint(L"正在记录日志（C+\x60 / 托盘菜单结束）");
+        RecHistAdd("记录开始（%s）", who);
+        if (src == REC_SRC_CHORD) {
+            /* 探测交给执行线程：NavProbe 会做跨进程 SendMsg + UIA COM 往返，
+               是几百毫秒级的阻塞。留在主线程就是同一个根因 —— 期间松开 Caps
+               的 keyup 会被系统跳过，g_cMod 卡住，之后按 Tab 冒出大写锁定。 */
+            ActJob j; memset(&j, 0, sizeof(j)); j.act = ACT_PROBE; ActPost(&j);
+        } else {
+            CapLog("  [探测] 从托盘菜单开启：此刻前台是本程序自己的菜单，跳过焦点探测"
+                   "（要看的是上面那行「前台(开记录那一刻)」）");
+        }
+        /* 开始记录的气泡 = **隐私提示**（原来的文案只说了"焦点探测写入日志"，
+           力度不够）。记录会把焦点控件的文本片段落盘，属于"用户未必意识到的
+           数据外带"，必须在开始那一刻说清；托盘悬停提示只有一行、还要
+           悬停才看得到，承担不了这个提醒。 */
+        TrayBalloon(L"开始记录日志。注意隐私：记录期间会写入焦点控件的文本片段"
+                    L"（前 160 字符）与按词跳转位置，敏感内容上请勿长时间开启。",
+                    NULL);
+        return;
+    }
+
+    g_recording.store(false);
+    CapLog("===== REC END =====");
+    RecHistAdd("记录结束");
+    RecBeep(FALSE);                 /* 结束记录：另一声，与"出错/UAC"无关 */
+    /* 悬停提示由"暂停 / 记录中 / 自动屏蔽 / 滚轮可用"共同决定，统一入口是
+       TrayCurrentHint（见那里的优先级说明）。这里直接写"正在映射"，
+       在"暂停中结束记录"时会把提示改错 —— 而托盘提示是用户判断当前
+       状态的唯一依据。 */
+    TrayCurrentHint();
+    /* 结束也给一次明确反馈：开始有气泡，结束若只有一声提示音，很容易
+       让人以为"还在记录"，于是继续在敏感内容上操作。 */
+    {   /* 结束气泡里带上实际文件名：一次记录一个文件，不给名字等于
+           让人去 log\ 里猜哪份是刚录的。
+           顺带把它做成**可点击**的：点了就在资源管理器里打开并选中这份
+           日志（复用 C+F4 那条 shell 链路）。记录一旦结束，日志文件所在
+           的目录就未必还找得到 —— 这是"刚录完那份"唯一的一键入口。
+           注意传的是 g_logPath 而不是拼出来的显示文本：气泡里那行是
+           "log\<文件名>"，是给人看的，不是能去解析的路径。 */
+        WCHAR tip[160];
+        const WCHAR* slash = wcsrchr(g_logPath, L'\\');
+        _snwprintf_s(tip, 160, _TRUNCATE, L"日志记录已结束（写入 log\\%s）"
+                     L"—— 点击打开所在位置",
+                     slash ? (slash + 1) : g_logPath);
+        TrayBalloon(tip, g_logPath);
+    }
+    /* 诊断期间 UIA/MSAA 等 COM 基础设施已加载，结束记录后压回工作集 */
+    TrimWorkingSet();
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     /* explorer 重启后系统清空了通知区（图标连同悬停提示一起没了），必须重新
        ADD，**并把完整提示一起重建**（只 ADD 的话 szTip 是裸 APP_NAME，
@@ -841,7 +1419,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
        此时钩子早已装好，TrayCurrentHint 能读到真实状态，重建出的文案与当时一致。
        ★ 这条广播要能被收到，前提是 WinMain 里把它放进了 UIPI 白名单 ——
        管理员运行时 explorer 的广播本来是会被 UIPI 拦掉的（见 TrayStartRetry）。 */
-    if (msg == s_taskbarCreated && s_taskbarCreated) { TrayRebuild(); return 0; }
+    if (msg == s_taskbarCreated && s_taskbarCreated) {
+        TrayRebuild();
+        /* explorer 重启会顺手清掉通知区图标；它同时也是一个**可能的失效诱因**
+           （重启前后前台程序/任务栏都变过），所以进"前情"。 */
+        RecHistAdd("explorer 重建任务栏：托盘图标已重建");
+        return 0;
+    }
 
     switch (msg) {
     /* ---- 和弦引擎事件 ---- */
@@ -866,81 +1450,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
            状态变化悄悄顶掉（否则托盘会显示"正在映射"而实际是暂停中）。 */
         if (!g_state.paused)
             TrayHint(wp ? L"已自动屏蔽（前台程序在名单内）" : L"正在映射");
+        /* 进"前情"：自动屏蔽与暂停一样，是"映射在这个程序里完全不介入"，
+           而且只在该程序是前台时才成立 —— 事后必须能对上"什么时候、在谁那儿"。 */
+        RecHistAdd(wp ? "进入自动屏蔽（前台程序命中 [AutoDisable]）" : "退出自动屏蔽");
         return 0;
     case WM_PROBE:
-        /* C+`：切换诊断记录。开始=探测当前焦点并记录；再按=结束记录。
-           起止各响一声不同的系统事件音（见 RecBeep），并同步托盘悬停提示内容。
-           探测结果只写日志（原来会弹一个模态对话框，既冻住引擎又难以阅读/复制）。 */
-        g_recording.store(!g_recording.load());
-        if (g_recording.load()) {
-            /* 先开新文件，再写第一行：本次记录的日志从空文件开始 */
-            LogNewSession();
-            CapLog("===== REC START =====");
-            /* 配置值入日志：排查"配置没生效"类问题时一目了然 */
-            CapLog("配置: MaxArrowSteps=%d OverStepCtrl=%d LogMaxKB=%d RunAsAdmin=%d",
-                   CfgInt(CFG_MAX_ARROW_STEPS), CfgBool(CFG_OVER_STEP_CTRL) ? 1 : 0,
-                   CfgInt(CFG_LOG_MAX_KB), CfgBool(CFG_RUN_AS_ADMIN) ? 1 : 0);
-            {   /* 实际生效的修饰激活键（编译期常量，见 cap.h）：排查按键映射时一眼可见 */
-                WCHAR ek[MODE_KEYS_MAXLEN], sk[MODE_KEYS_MAXLEN];
-                char  eb[MODE_KEYS_MAXLEN * 3], sb[MODE_KEYS_MAXLEN * 3];
-                ModeKeysText(MODE_ENHANCE, ek, MODE_KEYS_MAXLEN);
-                ModeKeysText(MODE_SHIFT,   sk, MODE_KEYS_MAXLEN);
-                WideCharToMultiByte(CP_UTF8, 0, ek, -1, eb, (int)sizeof(eb), NULL, NULL);
-                WideCharToMultiByte(CP_UTF8, 0, sk, -1, sb, (int)sizeof(sb), NULL, NULL);
-                CapLog("按键: 增强=%s 选区=%s（固定值，不读配置） WheelScrollMul=%d "
-                       "AutoScrollInterval=%d AutoScrollFastMs=%d",
-                       eb, sb, CfgInt(CFG_WHEEL_SCROLL_MUL), CfgInt(CFG_AUTOSCROLL_INTERVAL),
-                       CfgInt(CFG_AUTOSCROLL_FAST_MS));
-            }
-            {   /* 持续滚动的两端方向：AutoScrollFastMs 是"最快"，毫秒数必须
-                   **小于** AutoScrollInterval（起步）才有提速空间。写反了不会
-                   崩（act.c 里 `if (fast > slow) fast = slow`），但提速阶梯会
-                   **静默退化成恒定速度** —— 现象只是"再滚一下没变快"，极难
-                   自查，所以在诊断日志里明说。 */
-                int slow = CfgInt(CFG_AUTOSCROLL_INTERVAL);
-                int fast = CfgInt(CFG_AUTOSCROLL_FAST_MS);
-                CapLog("自动滚动: 起步=%dms/格 最快=%dms/格 %s", slow, fast,
-                       (fast >= slow) ? "（!! 最快 >= 起步：提速已退化为恒速）" : "");
-            }
-            RecBeep(TRUE);                  /* 开始记录：短促的"注意"音 */
-            TrayHint(L"正在记录日志（C+\x60 结束）");
-            /* 探测交给执行线程：NavProbe 会做跨进程 SendMsg + UIA COM 往返，
-               是几百毫秒级的阻塞。留在主线程就是同一个根因 —— 期间松开 Caps
-               的 keyup 会被系统跳过，g_cMod 卡住，之后按 Tab 冒出大写锁定。 */
-            { ActJob j; memset(&j, 0, sizeof(j)); j.act = ACT_PROBE; ActPost(&j); }
-            /* 开始记录的气泡 = **隐私提示**（原来的文案只说了"焦点探测写入日志"，
-               力度不够）。记录会把焦点控件的文本片段落盘，属于"用户未必意识到
-               的数据外带"，必须在开始那一刻说清；托盘悬停提示只有一行、还要
-               悬停才看得到，承担不了这个提醒。 */
-            TrayBalloon(L"开始记录日志。注意隐私：记录期间会写入焦点控件的文本片段"
-                        L"（前 160 字符）与按词跳转位置，敏感内容上请勿长时间开启。", NULL);
-        } else {
-            CapLog("===== REC END =====");
-            RecBeep(FALSE);                 /* 结束记录：另一声，与"出错/UAC"无关 */
-            /* 悬停提示由"暂停 / 记录中 / 自动屏蔽 / 滚轮可用"共同决定，统一入口是
-               TrayCurrentHint（见那里的优先级说明）。这里直接写"正在映射"，
-               在"暂停中结束记录"时会把提示改错 —— 而托盘提示是用户判断当前
-               状态的唯一依据。 */
-            TrayCurrentHint();
-            /* 结束也给一次明确反馈：开始有气泡，结束若只有一声提示音，很容易
-               让人以为"还在记录"，于是继续在敏感内容上操作。 */
-            {   /* 结束气泡里带上实际文件名：一次记录一个文件，不给名字等于
-                   让人去 log\ 里猜哪份是刚录的。
-                   顺带把它做成**可点击**的：点了就在资源管理器里打开并选中这份
-                   日志（复用 C+F4 那条 shell 链路）。记录一旦结束，日志文件所在
-                   的目录就未必还找得到 —— 这是"刚录完那份"唯一的一键入口。
-                   注意传的是 g_logPath 而不是拼出来的显示文本：气泡里那行是
-                   "log\<文件名>"，是给人看的，不是能去解析的路径。 */
-                WCHAR tip[160];
-                const WCHAR* slash = wcsrchr(g_logPath, L'\\');
-                _snwprintf_s(tip, 160, _TRUNCATE, L"日志记录已结束（写入 log\\%s）"
-                             L"—— 点击打开所在位置",
-                             slash ? (slash + 1) : g_logPath);
-                TrayBalloon(tip, g_logPath);
-            }
-            /* 诊断期间 UIA/MSAA 等 COM 基础设施已加载，结束记录后压回工作集 */
-            TrimWorkingSet();
-        }
+        /* C+`：切换诊断记录。**实现已移到 RecToggle** —— 托盘菜单的「记录日志」
+           必须走同一条路，否则两边的开场/收尾（新文件、开场快照、前情、气泡、
+           心跳计时）迟早各写一遍、再各错一处。 */
+        RecToggle(REC_SRC_CHORD);
         return 0;
     case WM_TRIG_DOWN: {             /* 触发键按下：立即开火 */
         int act = (int)wp;
@@ -1053,6 +1571,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == TRAY_RETRY_TIMER) { TrayRetryTick(); return 0; }
         if (wp == HELP_TIMER) { HelpTick(); return 0; }
         if (wp == INFO_TIMER) { InfoTick(); return 0; }
+        if (wp == REC_WATCH_TIMER) { WatchTick(); return 0; }
         if (wp != 2) break;
         if (!g_cMod) { ResetEngine(); return 0; }
         ULONGLONG now = GetTickCount64();
@@ -1134,6 +1653,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             wp == WTS_CONSOLE_DISCONNECT || wp == WTS_REMOTE_DISCONNECT) {
             if (g_recording.load())
                 CapLog("会话事件 %u：按住状态已复位（期间 keyup 已丢失）", (unsigned)wp);
+            WatchSessionLock(TRUE);    /* 看门狗：锁定期间不判 CapsLock（锁屏上它会正常切换） */
             ModHoldReset();        /* 钩子侧：按住状态 + 吞键配对表 */
             g_btnCount = 0;
             ResetEngine();
@@ -1142,8 +1662,29 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 CapLog("持续滚动：终止（会话锁定/断开）");
             ActAutoScrollStop();
             TrayCurrentHint();
+        } else if (wp == WTS_SESSION_UNLOCK) {
+            /* 解锁：锁屏期间钩子收不到任何按键，但**系统里的 CapsLock 可能已经
+               被切过**（用户在锁屏上按了 Caps）。这里复位一次并让看门狗重建
+               基线 —— 否则解锁后第一拍就会把它当成"映射失效"误报。 */
+            WatchSessionLock(FALSE);
+            ModHoldReset();        /* 锁屏期间松开的按键，钩子没见过它们的 up */
+            g_btnCount = 0;
+            ResetEngine();
+            TrayCurrentHint();
         }
         return 0;
+    case WM_POWERBROADCAST:
+        /* 睡眠/唤醒：唤醒瞬间系统的"最后输入时刻"会被刷新，而我们的钩子在这段
+           时间里什么都没看到 —— 不处理就是一条假告警。所以把观测起点挪到此刻，
+           并重建 CapsLock 基线（睡眠期间它可能被切过）。 */
+        if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND ||
+            wp == PBT_APMRESUMECRITICAL) {
+            s_watchStart = GetTickCount64();
+            s_capsBaseValid = FALSE;
+            s_lastTick = 0;      /* 睡眠那段不算主线程停顿 */
+            RecHistAdd("系统从睡眠中恢复（看门狗重新建立基线）");
+        }
+        return TRUE;
     case WM_IME_SETCONTEXT:
         /* 不给 IME 关联 UI：见 ImmAssociateContext 注释 */
         return 0;
@@ -1260,6 +1801,7 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE hPrev,
        失败不重试就再也没人补这个图标（见 TrayStartRetry 的说明）。 */
     if (!TrayAdd()) {
         CapLog("托盘：首次添加图标失败（任务栏尚未就绪），开始定时重试");
+        RecHistAdd("托盘：首次添加图标失败（任务栏尚未就绪），开始定时重试");
         TrayStartRetry();
     }
 
@@ -1286,7 +1828,8 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE hPrev,
         /* 退回同步兜底（见 act.c 的 ActPost）：动作改在**承载钩子的线程**上执行，
            目标程序卡住时能把输入冻住近一秒（跨进程 COM 的限时预算见 nav.c）。
            功能还在、代价明显，所以除了日志还要让用户看见并自己去重启。 */
-        CapLog("ActStart 失败：动作退回主线程同步执行（输入响应性下降）");
+        RecWarn("ActStart 失败：动作退回主线程同步执行（输入响应性下降，"
+                "主线程容易被卡住 -> 钩子可能被系统摘除）");
         TrayBalloon(L"执行线程创建失败：动作改在主线程执行，遇到卡住的程序会明显卡顿，"
                     L"建议重启程序。", NULL);
     }
@@ -1310,9 +1853,27 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE hPrev,
     if (!HookInstall()) {
         TrayHint(L"钩子安装失败（可能被安全软件拦截）");
         TrayBalloon(L"CapsEnhance 启动失败：键盘钩子安装失败，可能被安全软件拦截。", NULL);
+        RecWarn("键盘钩子安装失败（可能被安全软件拦截）——映射完全不工作");
         rc = 1;
         g_quit = TRUE;
         DestroyWindow(g_mainWnd);      /* 走统一收尾，不留托盘残影 */
+    } else {
+        /* 存活看门狗从**装好钩子这一刻**开始跑（1 秒一拍，只读三个状态，
+           不注入、不改任何东西；两条判据见前面的同名注释）。
+           它必须在记录之外也一直跑：用户是先遇到"失效"、再想起来去开记录的，
+           而这条失效本身只有看门狗能当场留下证据。 */
+        s_watchStart = GetTickCount64();
+        s_lastTick = s_watchStart;      /* 停顿计时从这里起算 */
+        SetTimer(g_mainWnd, REC_WATCH_TIMER, REC_WATCH_MS, NULL);
+        /* 启动进"前情"：一次记录的第一段，应该是"这次运行是什么时候、以什么
+           身份起来的" —— 排查"是不是重启过/提权过/换过配置"时先看这一行。 */
+        {
+            char fg[192];
+            FgProcTextA(GetForegroundWindow(), fg, sizeof(fg));
+            RecHistAdd("启动：pid=%lu 管理员=%d 鼠标钩子=%d 前台=%s",
+                       (unsigned long)GetCurrentProcessId(), (int)IsRunElevated(),
+                       (int)HookMouseAvailable(), fg);
+        }
     }
 
     if (!g_quit) {
@@ -1359,6 +1920,10 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE hPrev,
             AppendMenuW(g_menu, MF_STRING, IDM_FOLDER, L"程序文件夹");
             AppendMenuW(g_menu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(g_menu, MF_STRING, IDM_PAUSE, L"暂停映射");
+            /* 「记录日志」：勾选态由 SetMenuRecordText 每次弹出前刷新。
+               放在这里（而不是最下面"程序"那组）是因为它和「暂停映射」一样，
+               是"映射当前怎么工作"的开关，也是失效时最先要找的两项。 */
+            AppendMenuW(g_menu, MF_STRING, IDM_RECORD, L"记录日志（C+\x60）");
             AppendMenuW(g_menu, MF_STRING, IDM_UNPINALL, L"取消全部置顶");
             AppendMenuW(g_menu, MF_STRING, IDM_SETTINGS, L"设置...");
             AppendMenuW(g_menu, MF_STRING, IDM_RESTART, L"重启程序");

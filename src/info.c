@@ -165,7 +165,13 @@ BOOL InfoHandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
     CfgSetInt(CFG_INFO_H, h);
 
     WCHAR path[MAX_PATH];
-    if (ConfigFilePath(path, MAX_PATH) && !ConfigSaveFile(path) && g_recording.load())
-        CapLog("  [窗口信息] 尺寸写回失败：%ls", path);
+    if (ConfigFilePath(path, MAX_PATH) && !ConfigSaveFile(path) && g_recording.load()) {
+        /* 路径里可能有中文：按 UTF-8 转一次再用 %s —— `%ls` 走 CRT 的窄字符转换
+           （默认 "C" locale 只认 ASCII），会截在半路甚至整行丢掉。 */
+        char p8[MAX_PATH * 3 + 1];
+        p8[0] = 0;
+        WideCharToMultiByte(CP_UTF8, 0, path, -1, p8, (int)sizeof(p8), NULL, NULL);
+        CapLog("  [窗口信息] 尺寸写回失败：%s", p8);
+    }
     return TRUE;
 }

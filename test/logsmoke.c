@@ -43,17 +43,40 @@ static long long file_size(const WCHAR* p) {
     return ((long long)d.nFileSizeHigh << 32) | (long long)d.nFileSizeLow;
 }
 
-/* 删掉 log\ 里上一次冒烟留下的日志：本次要能分辨"是不是新建的文件"，
-   目录必须起始为空（会话文件名带秒级时间戳，残留会让"最新的那份"判断失真）。 */
-/* 删掉本次冒烟**自己产生的**日志（写入时间晚于 startedFt 的那些）。
+/* 会话日志名：CapsEnhance-<YYYYMMDD>-<HHMMSS>[-<序号>].log。
+   按形状逐段判，不用 `CapsEnhance-*.log` 一把梭：同目录下还按日放着背景日志
+   （CapsEnhanceBackground-<YYYYMMDD>.log），宽松匹配会把那份当成"最新会话"，
+   然后拿它去验轮转 —— 一份本来就没超限的文件自然验不过。 */
+static BOOL is_session_name(const WCHAR* name) {
+    static const WCHAR* pfx = L"CapsEnhance-";
+    size_t n = wcslen(pfx);
+    if (wcsncmp(name, pfx, n) != 0) return FALSE;
+    const WCHAR* p = name + n;
+    for (int i = 0; i < 8; i++, p++) if (*p < L'0' || *p > L'9') return FALSE;
+    if (*p != L'-') return FALSE;
+    p++;
+    for (int i = 0; i < 6; i++, p++) if (*p < L'0' || *p > L'9') return FALSE;
+    if (*p == L'-') {                    /* 同一秒里的第二份：-<序号> */
+        p++;
+        if (*p < L'0' || *p > L'9') return FALSE;
+        while (*p >= L'0' && *p <= L'9') p++;
+    }
+    return wcscmp(p, L".log") == 0;
+}
+
+/* 删掉本次冒烟**自己产生的**会话日志（写入时间晚于 startedFt 的那些）。
    不要写成"删光 log\ 下所有 CapsEnhance*.log"：那里面还有用户自己的记录
    ——跑一次 CI 就把人家的历史诊断记录清空，实测踩过（本次开发中就删掉过
-   一份用户刚录的会话日志）。 */
+   一份用户刚录的会话日志）。
+   按日命名的那份背景日志（CapsEnhanceBackground-<YYYYMMDD>.log）**一概不碰**：
+   它可能同时装着用户今天早些时候的真实告警，就算本次冒烟往里补了一行，
+   删整份也是删掉了别人的证据。 */
 static void clear_new_logs(const FILETIME* startedFt) {
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW(logpattern(L"CapsEnhance*.log"), &fd);
     if (h == INVALID_HANDLE_VALUE) return;
     do {
+        if (!is_session_name(fd.cFileName)) continue;
         if (CompareFileTime(&fd.ftLastWriteTime, startedFt) <= 0) continue;
         WCHAR p[MAX_PATH];
         _snwprintf_s(p, MAX_PATH, _TRUNCATE, L"%s\\log\\%s", g_root, fd.cFileName);
@@ -62,21 +85,27 @@ static void clear_new_logs(const FILETIME* startedFt) {
     FindClose(h);
 }
 
-/* 找到本次记录新建的会话日志；有多份时取最后写的那份 */
-static int find_session(WCHAR* out, size_t cap) {
+/* 找到本次记录新建的会话日志；有多份时取最后写的那份。
+   `after` 之后的才算（= 本次冒烟产生的）：只按"最新"挑，会在"记录其实没开成"
+   时把用户上一次的记录当成本次的 —— 接着往那份文件里灌 3MB、再当成自己的删掉。
+   实测踩过：一次失败把用户前一天的会话日志删了。 */
+static int find_session(WCHAR* out, size_t cap, const FILETIME* after) {
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW(logpattern(L"CapsEnhance-*.log"), &fd);
     if (h == INVALID_HANDLE_VALUE) return 0;
-    FILETIME best = fd.ftLastWriteTime;
-    _snwprintf_s(out, cap, _TRUNCATE, L"%s\\log\\%s", g_root, fd.cFileName);
-    while (FindNextFileW(h, &fd)) {
-        if (CompareFileTime(&fd.ftLastWriteTime, &best) > 0) {
-            best = fd.ftLastWriteTime;
-            _snwprintf_s(out, cap, _TRUNCATE, L"%s\\log\\%s", g_root, fd.cFileName);
-        }
-    }
+    BOOL hit = FALSE;
+    FILETIME best;
+    memset(&best, 0, sizeof(best));
+    do {
+        if (!is_session_name(fd.cFileName)) continue;
+        if (after && CompareFileTime(&fd.ftLastWriteTime, after) < 0) continue;
+        if (hit && CompareFileTime(&fd.ftLastWriteTime, &best) <= 0) continue;
+        best = fd.ftLastWriteTime;
+        _snwprintf_s(out, cap, _TRUNCATE, L"%s\\log\\%s", g_root, fd.cFileName);
+        hit = TRUE;
+    } while (FindNextFileW(h, &fd));
     FindClose(h);
-    return 1;
+    return hit ? 1 : 0;
 }
 
 int main(void) {
@@ -120,7 +149,7 @@ int main(void) {
 
     int ok = 1;
     WCHAR sess[MAX_PATH];
-    if (find_session(sess, MAX_PATH)) {
+    if (find_session(sess, MAX_PATH, &startedFt)) {
         printf("[OK]   开始记录新建了会话日志 %ls\n", sess);
     } else {
         printf("[FAIL] log\\ 里没有时间戳会话日志（记录没开成新文件）\n");
