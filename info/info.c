@@ -54,7 +54,7 @@
 #define PATH_CAP 1024
 
 /* ================= 窗口信息弹窗（CapsEnhanceInfo.exe） =================
-   `C + F12` 打开：把**开火那一刻的前台窗口**以及它所属进程的详情列成一屏文本，
+   `C + F5` 打开：把**开火那一刻的前台窗口**以及它所属进程的详情列成一屏文本，
    用一个多行可编辑控件承载（可拖选、可 Ctrl+C、可改，右键有常规编辑菜单）。
 
    为什么是独立 exe（不放进主程序）：见 src/info_shared.h 的文件头。一句话
@@ -136,7 +136,7 @@
 #define COLLECT_TIMEOUT_MS 6000
 
 /* 同时在跑的采集线程上限。看门狗作废的只是 UI 侧的等待，挂住的线程本身收不回来；
-   没有这个上限，反复按 F12 会一直叠线程。到上限就明说"上一次还没结束"。 */
+   没有这个上限，反复按 F5 会一直叠线程。到上限就明说"上一次还没结束"。 */
 #define MAX_COLLECT_THREADS 2
 
 /* 采集上限：Chromium 系的顶层窗口底下能有上千个子窗口，全量列出来是几 MB
@@ -2206,7 +2206,7 @@ static void StartCollect(void) {
         return;
     }
     /* 看门狗作废的只是 UI 侧的等待，卡住的线程收不回来。到上限就明说，
-       否则反复按 F12 会一直叠线程。 */
+       否则反复按 F5 会一直叠线程。 */
     if (InterlockedCompareExchange(&g_threads, 0, 0) >= MAX_COLLECT_THREADS) {
         SetEditText(L"（上一次采集还没结束，请稍候；也可以关闭窗口重开）\n");
         return;
@@ -2828,7 +2828,7 @@ static HWND PickLaunchTarget(void) {
 
 /* ---------- 窗口过程 ---------- */
 
-/* 把本窗口抬回前面。再按一次 C+F12 时，主程序只是把目标 Post 过来 —— 它是
+/* 把本窗口抬回前面。再按一次 C+F5 时，主程序只是把目标 Post 过来 —— 它是
    托盘后台进程，按前台锁规则**没有资格**替别人设前台窗口，那一步通常只闪一下
    任务栏按钮，窗口仍被别的程序压着。抢前台要连输入队列一起抢（AttachThreadInput
    到前台线程），而这件事必须在弹窗自己的线程上做：主程序主线程是低级键盘钩子
@@ -2858,7 +2858,7 @@ static void SaveSizeToParent(void) {
     RECT rc;
     if (IsZoomed(g_hwnd)) {
         /* 最大化时 GetWindowRect 给的是整块工作区，把这个尺寸写回 InfoW/InfoH
-           等于下次一按 F12 就铺满屏幕。要存的是**还原后**的尺寸。 */
+           等于下次一按 F5 就铺满屏幕。要存的是**还原后**的尺寸。 */
         WINDOWPLACEMENT wp;
         memset(&wp, 0, sizeof(wp));
         wp.length = sizeof(wp);
@@ -2905,10 +2905,10 @@ static LRESULT CALLBACK InfoProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(hwnd, TID_ARMED);     /* 主程序来消息了：不需要那条兜底 */
         /* 唤出 / 换目标是"给我看这个窗口"，直接采集，**不**弹"丢弃修改"确认。
            那条确认只属于右键菜单里用户主动点的"刷新"（见 Refresh）—— 把它套在
-           唤出上，会让每次按 F12 都先问一句，且首帧字体/主题格式化已把缓冲标脏，
+           唤出上，会让每次按 F5 都先问一句，且首帧字体/主题格式化已把缓冲标脏，
            第一次唤出就会平白弹框。 */
         RequestCollect();
-        ForceForeground();           /* 再按一次 F12 要连"看得见"一起保证 */
+        ForceForeground();           /* 再按一次 F5 要连"看得见"一起保证 */
         return 0;
     }
     switch (msg) {
@@ -3074,7 +3074,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE hPrev,
     g_inst = hInst;
 
     /* 已经有一个在跑（上一轮还没退完）：把目标转给它，自己退。
-       多实例会让"再按一次 F12"变成两个窗口，而用户要的是"看同一个"。 */
+       多实例会让"再按一次 F5"变成两个窗口，而用户要的是"看同一个"。 */
     if (FindWindowW(INFO_CLASS, NULL)) {
         g_msgOpen = RegisterWindowMessageW(INFO_MSG_OPEN);
         ULONG_PTR t = ArgHWND(cmdLine, L"--hwnd");
@@ -3138,7 +3138,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE hPrev,
     int w = MulDiv(g_wDip, g_dpi, 96);
     int h = MulDiv(g_hDip, g_dpi, 96);
     /* 不置顶：这是个要长期摆在一边的编辑器，盖住别人家窗口反而是干扰。
-       再按一次 C+F12 时由本窗口收到 OPEN 后自己抬回来（ForceForeground）。
+       再按一次 C+F5 时由本窗口收到 OPEN 后自己抬回来（ForceForeground）。
        不用 TOOLWINDOW：它需要进任务栏（用户可能顺手点回去看别的窗口）。 */
     g_hwnd = CreateWindowExW(0, INFO_CLASS, APP_TITLE,
                              WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,

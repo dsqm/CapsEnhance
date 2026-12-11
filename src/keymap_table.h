@@ -89,7 +89,7 @@ static const ActionDef kActions[] = {
     /* 窗口信息：单发命令，同样不发键。窗口在独立 exe（CapsEnhanceInfo.exe）里，
        目标取 main.c 在开火那一刻快照的前台窗口 —— 与「打开所在文件夹」同一个
        快照时机、同一个理由（投递是异步的，等执行时前台可能已经换了）。 */
-    { ACT_INFO,      VK_F12,     0,          -1, ACTF_SINGLE_SHOT | ACTF_NO_SHIFT | ACTF_INFO, "窗口信息(F12)", "窗口|信息" },
+    { ACT_INFO,      VK_F5,      0,          -1, ACTF_SINGLE_SHOT | ACTF_NO_SHIFT | ACTF_INFO, "窗口信息(F5)", "窗口|信息" },
     /* 超级复制（C）：单发命令，不发键。取**按下那一刻**光标所指控件的文字
        （目标的屏幕坐标由 main.c 的 PostAct 快照进 ActJob.pt，理由与窗口快照
        相同：投递是异步的），清洗后写剪贴板，再在屏幕下方弹一个不抢焦点的

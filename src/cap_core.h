@@ -93,7 +93,7 @@
 #define ACT_PGUP     21              /* 上翻页（-）：发 VK_PRIOR，光标/滚动类 -> 可重复、可带选区 */
 #define ACT_PGDOWN   22              /* 下翻页（=）：发 VK_NEXT，光标/滚动类 -> 可重复、可带选区 */
 #define ACT_PIN      23              /* 窗口置顶开关（T）：翻转类 -> 单发，见 pin.cpp */
-#define ACT_INFO     24              /* 窗口信息（F12）：拉起独立 exe 列出窗口/进程详情 */
+#define ACT_INFO     24              /* 窗口信息（F5）：拉起独立 exe 列出窗口/进程详情 */
 #define ACT_COPYTEXT 25              /* 超级复制（C）：取光标下控件的文字 -> 剪贴板 -> 预览浮层 */
 #define ACT_PASTEPLAIN 26            /* 纯文本粘贴（V）：剪贴板内容剥掉格式 -> 粘进前台窗口 */
 

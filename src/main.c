@@ -1486,7 +1486,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                它只是"拉起/唤起另一个进程的窗口"，在主线程上做才是对的
                （要按和弦的寿命开合，见 help.c）。 */
             if (ActHasFlag(act, ACTF_HELP)) HelpShow();
-            /* 窗口信息（C+F12）：同样不走执行线程 —— 它只拉起/前置另一个进程
+            /* 窗口信息（C+F5）：同样不走执行线程 —— 它只拉起/前置另一个进程
                的窗口。采集全部在子进程里做，这里的 CreateProcess + PostMessage
                都是"发起"性质，不阻塞（理由见 src/info.c 的文件头）。 */
             if (ActHasFlag(act, ACTF_INFO)) InfoOpen(GetForegroundWindow());

@@ -341,12 +341,12 @@ static CfgDef kCfg[CFG_COUNT] = {
       "; 在 AHK 里加一行 >#^+b::return 兜底即可（AHK 已绑的键会被它自己吞掉，\n"
       "; 只有没绑的键才漏给系统）。\n" },
 
-    /* ---- 窗口信息弹窗（C + F12；独立 exe，见 info/info.c 与 src/info.c）----
+    /* ---- 窗口信息弹窗（C + F5；独立 exe，见 info/info.c 与 src/info.c）----
        四项都住在 [General]：本项目的标量配置一律在这里，且增量写回
        （ConfigSaveFile）只把 kCfg 的键写进这一段 —— 另开一段的结果是"新键被
        写回 [General]，而原文那段留着旧值"，同一项出现两处。 */
     { "infofont", "InfoFont", CFG_F_TEXT, 0, 0, 0, INFO_FONT_CAP, g_infoFont, 0,
-      "; 窗口信息弹窗（C + F12）的字体名：留空 = 按 Cascadia Mono / Consolas /\n"
+      "; 窗口信息弹窗（C + F5）的字体名：留空 = 按 Cascadia Mono / Consolas /\n"
       "; 微软雅黑 依次回落（用系统里实际装了的那个）。设置界面「窗口信息」段里\n"
       "; 可以点「选择字体…」挑，也可以直接在这里填字体名。\n" },
 

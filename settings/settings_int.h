@@ -37,7 +37,7 @@
 #define IDC_IME_LSHF   210
 #define IDC_IME_RSHF   211
 #define IDC_HYPER      226   /* 勾选框：Hyper 透传（HyperPassthrough） */
-/* 窗口信息弹窗（C+F12）的字体三行：字体名（文本）/ 字号 / 选择字体…（按钮） */
+/* 窗口信息弹窗（C+F5）的字体三行：字体名（文本）/ 字号 / 选择字体…（按钮） */
 #define IDC_INFO_FONT    212
 #define IDC_INFO_FSIZE   213
 #define IDC_INFO_FONTBTN 214

@@ -23,7 +23,7 @@
 #include <string.h>
 #include <wchar.h>
 
-/* ================= 窗口信息弹窗的"开"（主程序侧，C + F12） =================
+/* ================= 窗口信息弹窗的"开"（主程序侧，C + F5） =================
    窗口本身在**独立 exe**（info/info.c → bin/CapsEnhanceInfo.exe）里。这里只做
    三件事：拉起它、告诉它看哪个窗口、接住它回存的尺寸。为什么拆出去，见
    info_shared.h 的文件头（一句话：主线程是钩子宿主，不能去枚举别人家的窗口树）。
@@ -70,7 +70,7 @@ static void StopTick(void) {
    建窗后立刻开始采集。`--parent` 是它回存尺寸时要投递的窗口句柄 —— 主程序的
    窗口是 message-only 的，FindWindow 找不到它，只能由我们自己告诉它。 */
 /* exe 路径按长路径留容量：MAX_PATH(260) 在深目录里会截断，拼出来的
-   CapsEnhanceInfo.exe 路径不存在，F12 就只是静默没反应。 */
+   CapsEnhanceInfo.exe 路径不存在，F5 就只是静默没反应。 */
 #define INFO_PATH_CAP 1024
 
 static void SpawnInfo(void) {

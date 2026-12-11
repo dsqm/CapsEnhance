@@ -131,7 +131,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-rem Window info popup (C+F12): a fourth exe, same reasoning as the help overlay --
+rem Window info popup (C+F5): a fourth exe, same reasoning as the help overlay --
 rem it enumerates another process' window tree and queries its token/process info.
 rem Any of those calls can block on an unresponsive or protected target, and the
 rem main program's thread is the low-level keyboard hook host: blocking there gets

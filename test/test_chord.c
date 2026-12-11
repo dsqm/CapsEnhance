@@ -92,7 +92,7 @@ static void ResetHelpRec(void) { g_helpShow = 0; g_helpHide = 0; }
 
 /* ---- 窗口信息弹窗桩（src/info.c 不进本测试）----
    真实现会 CreateProcess 拉起 CapsEnhanceInfo.exe，还要对账送达目标 HWND；
-   本测试既不弹窗也不起进程，只记"请求了几次"，用来钉 C+F12 的接线与单发语义。 */
+   本测试既不弹窗也不起进程，只记"请求了几次"，用来钉 C+F5 的接线与单发语义。 */
 static int g_infoOpen = 0;
 void InfoOpen(HWND target) { (void)target; g_infoOpen++; }
 void InfoTick(void) { }
@@ -2360,14 +2360,14 @@ int main(void) {
         Drain();
     }
 
-    /* ---- 场景AJ：窗口信息弹窗（C+F12，独立 exe）----
+    /* ---- 场景AJ：窗口信息弹窗（C+F5，独立 exe）----
        与帮助窗口一样，弹窗本体是另一个进程，测不了像素与采集结果。能离线钉住
-       的是接线与寿命：F12 只接到这一个动作、不发键、单发；按下请求一次拉起，
+       的是接线与寿命：F5 只接到这一个动作、不发键、单发；按下请求一次拉起，
        抬起 / 松开 Caps 都**不重复**拉起（它的寿命与和弦无关，由用户关窗决定）。
-       顺带守住 F11 仍然空着 —— 功能键串行里新占的只有 F12 这一格。 */
+       顺带守住 F12 仍然空着 —— 功能键串行里占用的是 F5，F12 这一格已经腾出。 */
     {
-        CHECK(ActOfVk(VK_F12) == ACT_INFO, "AJ: 触发键 F12 -> 窗口信息动作");
-        CHECK(ActOfVk(VK_F11) == ACT_NONE, "AJ: F11 未被占用（新增的只有 F12）");
+        CHECK(ActOfVk(VK_F5) == ACT_INFO, "AJ: 触发键 F5 -> 窗口信息动作");
+        CHECK(ActOfVk(VK_F12) == ACT_NONE, "AJ: F12 未被占用（本次腾出）");
         CHECK(ActHasFlag(ACT_INFO, ACTF_INFO) &&
               ActHasFlag(ACT_INFO, ACTF_SINGLE_SHOT) &&
               ActHasFlag(ACT_INFO, ACTF_NO_SHIFT),
@@ -2376,13 +2376,13 @@ int main(void) {
 
         ResetInfoRec();
         Sim(CLI_CAPS, TRUE);  Pump(20);
-        Sim(VK_F12, TRUE);    Pump(20);
-        CHECK(g_infoOpen == 1, "AJ: 按下 C+F12 -> 请求拉起/前置信息窗一次");
-        Sim(VK_F12, FALSE);   Pump(20);
+        Sim(VK_F5, TRUE);     Pump(20);
+        CHECK(g_infoOpen == 1, "AJ: 按下 C+F5 -> 请求拉起/前置信息窗一次");
+        Sim(VK_F5, FALSE);    Pump(20);
         CHECK(g_infoOpen == 1, "AJ: 抬起不重复拉起（寿命不与和弦绑定）");
         Sim(CLI_CAPS, FALSE); Pump(20);
         CHECK(g_infoOpen == 1, "AJ: 松开 Caps 不重复拉起");
-        Sim(VK_F12, FALSE);   Pump(20);
+        Sim(VK_F5, FALSE);    Pump(20);
         Drain();
     }
 

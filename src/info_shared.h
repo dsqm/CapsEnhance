@@ -1,7 +1,7 @@
 #ifndef INFO_SHARED_H
 #define INFO_SHARED_H
 
-/* ================= 窗口信息弹窗（C + F12）的共享常量 =================
+/* ================= 窗口信息弹窗（C + F5）的共享常量 =================
    窗口本体在**独立 exe**（info/info.c → bin/CapsEnhanceInfo.exe）里，主程序侧
    只负责"拉起 / 前置 / 告诉它看哪个窗口"（见 src/info.c）。三处消费者各自
    include 这同一份定义，谁都不抄第二份：
