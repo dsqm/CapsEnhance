@@ -1605,7 +1605,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ActWheelPost((int)wp, (int)(lp & 0xFFFF), (lp & WM_WHEEL_ACCEL_FULL) != 0);
         return 0;
     case WM_WHEEL_ENH:
-        /* Caps+Alt/D+滚轮：驱动持续滚动（act.c 的持续滚动通道）。
+        /* Caps+Alt+滚轮：驱动持续滚动（act.c 的持续滚动通道）。
            这里同样只投递，主线程绝不做注入。 */
         ActAutoScrollWheel((int)wp);
         return 0;
@@ -1616,7 +1616,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_MODE_UP:
         /* 某个修饰模式的激活键全部抬起了（钩子投递）。
-           **这里刻意不终止持续滚动**（2026-09-11 改版）：松开 Alt/D 不再打断，
+           **这里刻意不终止持续滚动**（2026-09-11 改版）：松开 Alt 不再打断，
            滚动继续，直到用户按任意键/鼠标，或超过 10 分钟上限（act.c）。
            （此前这里有一句 `if (mode == MODE_ENHANCE) ActAutoScrollStop()`，
            与工作线程每拍自查 g_cMod/ModeDown 一起构成"松手即停"，现均已移除。） */
@@ -1814,7 +1814,7 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE hPrev,
        问题的标准成因。现在：配置 -> 键位表 -> 执行线程 -> 物理状态种子
        -> 最后才装钩子。 */
     ConfigLoad();   /* 读 CapsEnhance.ini（缺失则写注释模板） */
-    KeyMapInit();   /* 装配修饰激活键（编译期常量 Alt+D / F，见 cap.h） */
+    KeyMapInit();   /* 装配修饰激活键（编译期常量 Alt / F，见 cap.h） */
 
     /* 置顶线程（C+T 用，见 pin.c）：必须在执行线程之前起。
        这里建好之后 s_tool 就不再变化，动作线程直接 PostMessage 过去即可 ——

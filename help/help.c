@@ -179,7 +179,7 @@ static const KeyDef kLayout[] = {
    （0 不处理 / 1 切中文 / 2 切英文），启动时读出来覆盖 kFootDesc 的默认值 —— 
    写死一个"切中文"在这里，用户把配置一改这张图就开始撒谎。 */
 static const char* kFootKey[] = {
-    "Caps+滚轮", "Caps+Alt/D+滚轮", "Caps+Shift+滚轮", "Caps+左键拖动",
+    "Caps+滚轮", "Caps+Alt+滚轮", "Caps+Shift+滚轮", "Caps+左键拖动",
     "单击 Caps", "单击左 Shift", "单击右 Shift",
 };
 static const char* kFootDesc[] = {
@@ -324,14 +324,13 @@ static void KeyNameOf(int vk, WCHAR* out, int cap) {
 }
 
 /* 这个键的**功能文案**（表里来的，UTF-8）。
-   ★ 两条不在动作表里的键在这里补：Caps / D / Alt / F 是**模式激活键**（"按住
+   ★ 两条不在动作表里的键在这里补：Caps / Alt / F 是**模式激活键**（"按住
    谁"这件事本身是语法，见 cap.h 的修饰模式表），不是"触发键 → 动作"；
    ` 是 hook.c 里特殊处理的诊断键（PROBE_KEY），它的文案借用 ACT_PROBE 那条 —— 
    文案仍然只有一份（在共享的键位表里）。 */
 static const char* LabelOfVk(int vk) {
     if (vk == VK_CAPITAL) return "按住";
-    if (vk == VK_LMENU)   return "增强";   /* 左 Alt 与 D 同为增强键 */
-    if (vk == 'D')        return "增强";
+    if (vk == VK_LMENU)   return "增强";   /* 左 Alt 是增强键 */
     if (vk == 'F')        return "选区";
     if (vk == VK_OEM_3) {
         for (int i = 0; i < ACT_N; i++)
@@ -346,7 +345,7 @@ static const char* LabelOfVk(int vk) {
 /* 这个键的功能名字号微调（像素，来自键位表那条动作的 labelSizePx；0 = 不调）。
    与 LabelOfVk 同一个查法：文案与"这条文案要多大的字"必须来自同一行数据。 */
 static int LabelSizeAdjOfVk(int vk) {
-    if (vk == VK_CAPITAL || vk == VK_LMENU || vk == 'D' || vk == 'F') return 0;
+    if (vk == VK_CAPITAL || vk == VK_LMENU || vk == 'F') return 0;
     if (vk == VK_OEM_3) {
         for (int i = 0; i < ACT_N; i++)
             if (kActions[i].act == ACT_PROBE) return kActions[i].labelSizePx;
@@ -594,9 +593,9 @@ static void DrawAllText(HDC dc, float kbdX, float kbdY, float u, float capH) {
 
         const char* lab = LabelOfVk(k->vk);
         BOOL mapped = (lab != NULL);
-        /* Caps / D / Alt 这三个修饰键用琥珀色：它们是"按住谁"的语法，
+        /* Caps / Alt 这两个修饰键用琥珀色：它们是"按住谁"的语法，
            与"按一下做什么"的动作在语义上不是一类，颜色上也就该分开。 */
-        BOOL mod = (k->vk == VK_CAPITAL || k->vk == 'D' || k->vk == VK_LMENU);
+        BOOL mod = (k->vk == VK_CAPITAL || k->vk == VK_LMENU);
 
         WCHAR name[32];
         KeyNameOf(k->vk, name, 32);
@@ -793,7 +792,7 @@ static BOOL Render(void) {
             for (int i = 0; i < LAYOUT_N; i++) {
                 const KeyDef* k = &kLayout[i];
                 BOOL mapped = (LabelOfVk(k->vk) != NULL);
-                BOOL mod = (k->vk == VK_CAPITAL || k->vk == 'D' || k->vk == VK_LMENU);
+                BOOL mod = (k->vk == VK_CAPITAL || k->vk == VK_LMENU);
                 Gdiplus::GraphicsPath path;
                 AddRoundRect(&path, kbdX + k->x * u, kbdY + kRowY[k->row] * u,
                              k->w * u - u * CAP_GAP_K, capH, u * KEY_RADIUS_U);

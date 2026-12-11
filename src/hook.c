@@ -259,7 +259,7 @@ static BOOL AutoDisableHit(void) {
 
    判据用 g_phys（钩子自己维护的**物理**按下表，不含注入），覆盖三类键：
      · 修饰键（Alt/Ctrl/Shift/Win 左右）—— 系统的组合键语义会被我们打断；
-     · 触发键（J K L I P ; R W Space Tab N O）与模式激活键（默认 Alt/D/F）；
+     · 触发键（J K L I P ; R W Space Tab N O）与模式激活键（默认 Alt/F）；
      · 诊断键 `。
    键位表是数据的，所以这里一律查询（ActOfVk / ModeFindByVk），不写死键名；
    以后改键位不用回来改这里。
@@ -563,13 +563,14 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
             return 1;
         }
 
-        /* ---- 修饰模式的激活键（默认 增强=Alt/D、选区=F） ----
+        /* ---- 修饰模式的激活键（默认 增强=Alt、选区=F） ----
            哪些键属于哪个模式由 keymap.c 的模式表决定（可由配置改），这里只问
-           "这个 vk 属于哪个模式" —— 所以"以后把 D 删掉、只留 Alt"不用动这里一行。
+           "这个 vk 属于哪个模式" —— 所以"以后换掉增强键"不用动这里一行。
 
            **始终跟踪**按下/抬起（没按 C 时也跟踪）：否则"没按 C 的时候松开
            修饰键"会让按住位图残留，之后按 C 再随便一滚就被当成增强模式。
-           仅在 C 按住期间屏蔽这些键；不按 C 时完全放行 —— D / F 照常打字。
+           仅在 C 按住期间屏蔽这些键；不按 C 时完全放行（Alt / F 都按系统
+           原生行为）。
            Alt 单独按下时系统发 WM_SYSKEYDOWN（上面的 down 判断已覆盖），
            屏蔽掉它就不会出现"Alt 被系统看到后激活菜单栏"的情况。 */
         int mode = ModeFindByVk(vk);
@@ -583,7 +584,7 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
                只能从触发键的 enh/shf 字段反推，而那一层看到的正是被怀疑的东西。 */
             if (g_cMod && g_recording.load())
                 CapLog("  [模式] %s vk=0x%02X %s -> 生效=%d",
-                       (mode == MODE_ENHANCE) ? "增强(Alt/D)" : "选区(F)",
+                       (mode == MODE_ENHANCE) ? "增强(Alt)" : "选区(F)",
                        vk, down ? "按下" : "抬起", (int)ModeDown(mode));
             if (!g_cMod) return PASS_OR_SWALLOW(vk, down);
             if (down) SwallowNote(vk);           /* 记下：它的 up 也要吞 */
@@ -683,7 +684,7 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
 
      · Caps+Shift（真实 Shift）：**横向滚动** —— 换轴向，物理格**吞掉**
        （放行就是"横一下、纵一下"的混滚，见下面 SendWheelHNotches 的说明）；
-     · Caps + 增强修饰（默认 Alt/D）：**持续滚动** —— 滚一下就自己一直滚；
+     · Caps + 增强修饰（默认 Alt）：**持续滚动** —— 滚一下就自己一直滚；
        物理格也**吞掉**：这时滚轮是"控制杆"而不是滚动器 —— 同向滚一下的
        唯一语义是**提速**，不该再顺带真滚一格（那就成了"提速 + 多滚一格"的
        双重效果）。启动时吞掉也不会没反馈：工作线程一激活就**立刻补发第一格**
@@ -787,7 +788,7 @@ static LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lPara
            松开 Caps 不该再切输入法。 */
         if (chord && delta != 0) s_capsUsed = TRUE;
 
-        /* ★ **唯一的"控制杆"**：Caps + 增强修饰键（默认 Alt/D）按着时的滚轮。
+        /* ★ **唯一的"控制杆"**：Caps + 增强修饰键（默认 Alt）按着时的滚轮。
            滚轮此时不是滚动器而是控制杆：同向滚 = 逐档调速（不再多滚一格）、
            反向滚 = 终止并把速度清零（都在 act.c 判定）。所以这一段**一律不打断**，
            并把这一格吞掉（返回 1，滚轮完全由我们接管，不会没反馈：通道一激活就

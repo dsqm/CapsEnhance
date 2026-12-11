@@ -76,8 +76,7 @@ static ModeDef* ModeOf(int mode) {
    为什么要有名字表而不是只认单字符：修饰键是非打印键，配置里写不出字符，
    只能写名字（Alt / LAlt / RAlt / Ctrl / Shift / Win）。
    名字比较不区分大小写（_strnicmp）；**单字符键名也必须大小写都认** ——
-   默认值写的是 "Alt, D"，配置文件里用户也常写大写，只认小写会让默认的
-   D 悄悄解析不出来（增强模式退化成只有 Alt），见 VkOfName。 */
+   配置里用户常写大写，只认小写会让 'D' 这类键名悄悄解析不出来，见 VkOfName。 */
 static const struct { const char* name; int vk; } kKeyNames[] = {
     { "alt",      VK_LMENU    },   /* 为兼容习惯：Alt = 左 Alt */
     { "lalt",     VK_LMENU    },
@@ -245,7 +244,7 @@ static void VkText(int vk, WCHAR* out, size_t cap) {
     }
 }
 
-/* 拼可读文本，便于日志与测试断言（默认增强模式 -> "Alt, D"）。 */
+/* 拼可读文本，便于日志与测试断言（默认增强模式 -> "Alt"）。 */
 int ModeKeysText(int mode, WCHAR* out, size_t cap) {
     const ModeDef* m = ModeOf(mode);
     if (!out || cap == 0) return 0;

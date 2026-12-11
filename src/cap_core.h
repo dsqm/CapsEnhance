@@ -16,7 +16,7 @@
    我们注入（否则物理格 + 补 (N-1) 格才是 N 格）。由钩子在"吞不吞"的同一
    次判定里写下 —— 就绪状态在滚动手势中会变，下游不能重新判。 */
 #define WM_WHEEL_ACCEL_FULL 0x10000
-#define WM_WHEEL_ENH   (WM_APP + 9) /* Caps+Alt/D+滚轮 持续滚动：wParam=delta */
+#define WM_WHEEL_ENH   (WM_APP + 9) /* Caps+Alt+滚轮 持续滚动：wParam=delta */
 #define WM_MODE_UP     (WM_APP + 10)/* 某修饰模式的激活键全部抬起：wParam=mode */
 #define WM_WHEEL_HACCEL (WM_APP + 11)/* 横向滚动（Caps+Shift+滚轮）：wParam=delta，lParam=倍数。
                                        方向同浏览器：滚轮向上 = 向左。钩子已吞掉物理格。 */
@@ -124,7 +124,7 @@
    但"模式"这层抽象保留：引擎与钩子只问"这个模式现在生效吗"，从不判断
    具体按的是哪个键，所以以后想换/删某个激活键，只改这一处常量即可，
    不用碰任何逻辑（keymap.c 的查询接口一律不变）。 */
-#define MODE_ENHANCE 0   /* 增强模式：激活键 Alt + D（点按触发键补齐到 3 次；配合滚轮自动滚动） */
+#define MODE_ENHANCE 0   /* 增强模式：激活键 Alt（点按触发键补齐到 3 次；配合滚轮自动滚动） */
 #define MODE_SHIFT   1   /* 选区模式：激活键 F（带 Shift 的选区位移） */
 #define MODE_COUNT   2
 
@@ -133,7 +133,7 @@
 
 /* 激活键（ASCII 文本、逗号或空格分隔）。**只在这一处定值**：
    keymap.c 用解析器把它读成虚拟键表，main.c 的日志回显同一份，避免漂移。 */
-#define MODE_ENHANCE_KEYS_DEFAULT "Alt, D"
+#define MODE_ENHANCE_KEYS_DEFAULT "Alt"
 #define MODE_SHIFT_KEYS_DEFAULT   "F"
 
 /* 长按重复节奏 */

@@ -24,7 +24,7 @@ BOOL ModeDown(int mode);
 void ModeResetAll(void);                /* 暂停/重启：清按住状态 */
 int  ModeKeyCount(int mode);            /* 配置/测试用 */
 int  ModeKeyAt(int mode, int i);
-int  ModeKeysText(int mode, WCHAR* out, size_t cap); /* 拼 "Alt, D"（日志/测试） */
+int  ModeKeysText(int mode, WCHAR* out, size_t cap); /* 拼 "Alt"（日志/测试） */
 
 /* ---------- 动作执行线程（src/act.c） ----------
    把"会阻塞数百毫秒"的发送动作从主线程挪到专职线程，避免 WH_KEYBOARD_LL
@@ -56,7 +56,7 @@ int  ActInFlight(void);           /* 队列中 + 正在执行的动作数       
 void ActDrain(void);              /* 等队列清空且当前动作结束                 */
 
 /* ================= 持续滚动通道（act.c：独立状态 + 独立线程） =================
-   **只有「Caps + 增强修饰键（默认 Alt/D） + 滚轮」走这里** —— 滚一下就一直滚，
+   **只有「Caps + 增强修饰键（默认 Alt） + 滚轮」走这里** —— 滚一下就一直滚，
    与滚轮是否还在动无关（`Caps+滚轮` 是另一回事：它只是瞬时倍数放大，走滚轮通道）。
 
      · 第一次滚 -> 启动，从 AutoScrollInterval 起步（阅读速度，最慢档）；

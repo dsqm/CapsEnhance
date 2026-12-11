@@ -434,7 +434,7 @@ int main(void) {
 
     /* 激活键列表 EnhanceKeys / ShiftKeys 已**从配置里去掉**（它们是"和弦语法"
        的一部分，不是给用户调的旋钮）：解析器不再认这两个键名、KeyMapInit 也
-       不读配置 —— 激活键固定为 cap.h 的 MODE_*_KEYS_DEFAULT（Alt+D / F）。
+       不读配置 —— 激活键固定为 cap.h 的 MODE_*_KEYS_DEFAULT（Alt / F）。
        相关行为由 test_chord 的场景 S 验证（随手写一个 ini 也不会改变键位）；
        "模板里不该再有这两项"由本文件末尾的模板用例断言。 */
 
@@ -460,8 +460,8 @@ int main(void) {
                ConfigGetImeMode(IME_KEY_RSHIFT) == IME_MODE_CN,
                "UPG: 补齐三个输入法键的默认值");
         KeyMapInit();
-        EXPECT(ModeKeyCount(MODE_ENHANCE) == 2 && ModeKeyCount(MODE_SHIFT) == 1,
-               "UPG: 激活键是编译期常量（Alt+D / F），与配置文件无关");
+        EXPECT(ModeKeyCount(MODE_ENHANCE) == 1 && ModeKeyCount(MODE_SHIFT) == 1,
+               "UPG: 激活键是编译期常量（Alt / F），与配置文件无关");
         FILE* fc = NULL;
         int hasLog = 0, hasSteps = 0, hasMode = 0, hasWheel = 0;
         int hasInterval = 0, hasHMul = 0, hasFast = 0, hasFontSize = 0;

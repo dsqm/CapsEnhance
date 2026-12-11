@@ -1,9 +1,9 @@
 /* ============================================================
    和弦引擎回归测试：直接调用底层钩子进程，注入按键序列，
    用另一个捕获钩子统计软件真实注入的方向键/Shift。
-   覆盖：模式修饰（增强=Alt/D、位移=F）在"按键乱序到达"下仍正确、
+   覆盖：模式修饰（增强=Alt、位移=F）在"按键乱序到达"下仍正确、
    长按重复/松手补齐、原生按词跳转按键序列，
-   以及"Caps+滚轮 = 快速滚动（倍数）"、"Caps+Alt/D+滚轮 = 持续滚动"
+   以及"Caps+滚轮 = 快速滚动（倍数）"、"Caps+Alt+滚轮 = 持续滚动"
    （都用注入计数钩子观测），"Caps+Shift+滚轮 = 横向滚动"
    （真实 Shift 决定轴向，且钩子吞掉物理格）。
    注意：引擎只问"某个模式是否生效"，从不判断按的是哪个键 ——
@@ -628,7 +628,7 @@ int main(void) {
 
     /* 键位表必须在引擎工作前装配好。生产路径在 WinMain 里调 KeyMapInit；
        本测试不走 WinMain（main.c 的 WinMain 被改名弃用），所以要显式调 ——
-       漏掉它模式表就是空的，Alt/D/F 一个都不生效（所有修饰场景会全红）。 */
+       漏掉它模式表就是空的，Alt/F 一个都不生效（所有修饰场景会全红）。 */
     KeyMapInit();
 
     WNDCLASSW wc = {0};
@@ -641,19 +641,19 @@ int main(void) {
                               CW_USEDEFAULT, CW_USEDEFAULT, 1, 1,
                               NULL, NULL, GetModuleHandleW(NULL), NULL);
 
-    /* ---- 场景A：严格要求顺序 —— J 先按、D 后到 = 无增强的一次左键 ----
+    /* ---- 场景A：严格要求顺序 —— J 先按、Alt 后到 = 无增强的一次左键 ----
        这里原先测的是"乱序和弦"：按下触发键后等 50ms 稳定期再开火，好让迟到的
-       Alt/D 也能生效。现已改成**严格要求顺序**（修饰键必须先按住，
+       Alt 也能生效。现已改成**严格要求顺序**（修饰键必须先按住，
        再按触发键）—— 稳定期已删除，按下即开火，反向顺序就是一次普通动作，
-       不再补正。这个场景就此反过来：D 迟到**不该**改变本次的发送。 */
+       不再补正。这个场景就此反过来：Alt 迟到**不该**改变本次的发送。 */
     Reset();
     Key(CLI_CAPS, TRUE); Pump(2);
-    Key('J', TRUE);  Pump(2);     /* 此刻 D 还没按住：本次就是无增强的左键 */
-    Key('D', TRUE);  Pump(2);     /* D 迟到：不补正 */
+    Key('J', TRUE);  Pump(2);     /* 此刻 Alt 还没按住：本次就是无增强的左键 */
+    KeyAlt(VK_LMENU, TRUE); Pump(2);   /* Alt 迟到：不补正 */
     Key('J', FALSE); Pump(2);
-    Key('D', FALSE); Pump(2);
+    KeyAlt(VK_LMENU, FALSE); Pump(2);
     END_SCENE();
-    CHECK(CountVk(VK_LEFT) == 1, "A: 严格要求顺序 C+J+D -> 只发 1 次左键（不补正）");
+    CHECK(CountVk(VK_LEFT) == 1, "A: 严格要求顺序 C+J+Alt -> 只发 1 次左键（不补正）");
 
     /* ---- 场景B：F 使 Shift 生效（严格序 C F J） ---- */
     Reset();
@@ -677,18 +677,18 @@ int main(void) {
     CHECK(CountVk(VK_LEFT) == 1 && CountVk(VK_LSHIFT) == 0,
           "C: 先 J 后 F -> 裸左键 1 次（不补 Shift）");
 
-    /* ---- 场景D：C+J 之后 D/F 才到 -> 仍是 1 次裸左键 ---- */
+    /* ---- 场景D：C+J 之后 Alt/F 才到 -> 仍是 1 次裸左键 ---- */
     Reset();
     Key(CLI_CAPS, TRUE); Pump(2);
     Key('J', TRUE);  Pump(2);
-    Key('D', TRUE);  Pump(2);
+    KeyAlt(VK_LMENU, TRUE); Pump(2);
     Key('F', TRUE);  Pump(2);
-    Key('J', FALSE); Pump(2);    /* D/F 门闩均生效 -> 不再补齐、也不加 Shift */
-    Key('D', FALSE); Pump(2);
+    Key('J', FALSE); Pump(2);    /* Alt/F 门闩均生效 -> 不再补齐、也不加 Shift */
+    KeyAlt(VK_LMENU, FALSE); Pump(2);
     Key('F', FALSE); Pump(2);
     END_SCENE();
     CHECK(CountVk(VK_LEFT) == 1 && CountVk(VK_LSHIFT) == 0,
-          "D: 先 J、后 D/F -> 1 次裸左键（序严格要求）");
+          "D: 先 J、后 Alt/F -> 1 次裸左键（序严格要求）");
 
     /* ---- 场景AB：按下触发键立即开火，不再等 50ms 稳定期 ----
        旧实现：按下后只置 pending，等 CHORD_SETTLE(50ms) 由 WM_TIMER 开火，
@@ -791,15 +791,15 @@ int main(void) {
     CHECK(CountVk(VK_LEFT) == leftFinal && CountVk(VK_DOWN) == downFinal,
           "I: 全部抬起后重复停止（不再无限输出左键）");
 
-    /* ---- 场景J：左 Alt 等同 D（增益），走系统键消息路径 ---- */
+    /* ---- 场景J：左 Alt 是增强键（增益），走系统键消息路径 ---- */
     Reset();
     Key(CLI_CAPS, TRUE); Pump(2);
-    KeyAlt(VK_LMENU, TRUE);  Pump(2);   /* WM_SYSKEYDOWN：门闩 D */
+    KeyAlt(VK_LMENU, TRUE);  Pump(2);   /* WM_SYSKEYDOWN：门闩 Alt */
     Key('J', TRUE);  Pump(2);
     Key('J', FALSE); Pump(2);           /* 短点：增益补齐到 3 */
     KeyAlt(VK_LMENU, FALSE); Pump(2);
     END_SCENE();
-    CHECK(CountVk(VK_LEFT) == 3, "J: 左Alt 等同 D（Caps+Alt+J = 3 次左键）");
+    CHECK(CountVk(VK_LEFT) == 3, "J: 左 Alt 是增强键（Caps+Alt+J = 3 次左键）");
     CHECK(CountVk(VK_LMENU) == 0, "J: Alt 本身不外泄（被屏蔽）");
 
     /* ---- 场景K：长按 J 中途松开 Caps -> 重复必须立刻停止 ---- */
@@ -906,7 +906,7 @@ int main(void) {
 
     /* ---- 场景N：按住 C 时鼠标滚轮的决策（三路分流 + 吞格只发生在横向） ----
        Caps + 滚轮            = **快速滚动**（WheelScrollMul 倍）-> WM_WHEEL_ACCEL
-       Caps + Alt/D + 滚轮     = **持续滚动**                   -> WM_WHEEL_ENH
+       Caps + Alt + 滚轮       = **持续滚动**                   -> WM_WHEEL_ENH
        Caps + Shift + 滚轮     = **横向滚动**                    -> WM_WHEEL_HACCEL
        **吞不吞物理格**：横向吞（物理格是纵向事件，放行就横纵混滚）；
        持续滚动档也吞 —— 那时滚轮是"控制杆"，同向滚的语义只有"提速"，
@@ -933,11 +933,11 @@ int main(void) {
           "N: 按住 C 下滚 -> 投递 delta=-120（方向原样带过去）");
 
     /* 加上增强修饰键 -> 持续滚动（另一条消息） */
-    Key('D', TRUE); Pump(2);
-    CHECK(Wheel(120, 0) == 1, "N: C+D+滚轮（持续滚动）-> 物理那一格被完全拦截");
-    CHECK(TakeWheelEnh(&d) && d == 120, "N: C+D+滚轮 -> 投递持续滚动请求");
+    KeyAlt(VK_LMENU, TRUE); Pump(2);
+    CHECK(Wheel(120, 0) == 1, "N: C+Alt+滚轮（持续滚动）-> 物理那一格被完全拦截");
+    CHECK(TakeWheelEnh(&d) && d == 120, "N: C+Alt+滚轮 -> 投递持续滚动请求");
     CHECK(!TakeWheelAccel(NULL, NULL), "N: 持续滚动时不走放大通道（互斥）");
-    Key('D', FALSE); Pump(2);
+    KeyAlt(VK_LMENU, FALSE); Pump(2);
 
     Wheel(120, LLMHF_INJECTED);          /* 我们注入出去的滚轮回到钩子 */
     CHECK(!TakeWheelAccel(NULL, NULL) && !TakeWheelEnh(NULL),
@@ -973,12 +973,12 @@ int main(void) {
 
     Reset();
     Key(CLI_CAPS, TRUE); Pump(2);
-    Key('D', TRUE); Pump(2);             /* 增益门闩：补齐规则对开关键不适用 */
+    KeyAlt(VK_LMENU, TRUE); Pump(2);     /* 增益门闩：补齐规则对开关键不适用 */
     Key(VK_TAB, TRUE); Pump(2);
     Key(VK_TAB, FALSE); Pump(2);         /* 短点 */
-    Key('D', FALSE); Pump(2);
+    KeyAlt(VK_LMENU, FALSE); Pump(2);
     END_SCENE();
-    CHECK(CountVk(VK_CAPITAL) == 1, "P: 带增益短点 C+D+Tab 也只切一次（不补齐）");
+    CHECK(CountVk(VK_CAPITAL) == 1, "P: 带增益短点 C+Alt+Tab 也只切一次（不补齐）");
 
     /* 争议路径：另一个键正在重复时按下 Tab（开关键），只切一次；
        随后松开那个键（引擎的"退回上一个仍按着的键"）不能把它再切一次
@@ -1267,7 +1267,7 @@ int main(void) {
 
     /* ---- 终止规则（2026-09-11 改版）：**松手不再打断** ----
        设计意图是"滚一下就能松手读，想停的时候按一下键"，于是：
-         松开 Alt/D、松开 Caps -> 继续滚；
+         松开 Alt、松开 Caps -> 继续滚；
          按任意键 / 鼠标按键按下 / 不带和弦的滚轮 -> 终止；
          Caps+Alt（增强修饰）+滚轮 -> 那是控制杆（调速），**不**终止；
          超过上限 -> 自行终止（避免"人走开了还在滚"）。 */
@@ -1492,7 +1492,7 @@ int main(void) {
     END_SCENE();
 
     /* ---- 场景S：EnhanceKeys / ShiftKeys 已**不再读配置** ----
-       "配置项中，去掉 EnhanceKeys = Alt, D 与 ShiftKeys = F，没必要读取配置"
+       "配置项中，去掉 EnhanceKeys 与 ShiftKeys，没必要读取配置"
        —— 激活键改成编译期常量（cap.h 的 MODE_*_KEYS_DEFAULT）：配置文件里
        即使写了这两项也一律忽略（解析器不认这两个键名，KeyMapInit 也不读）。
        这么做之所以安全，是因为"模式"这层抽象还在 —— 引擎只问"增强模式生效
@@ -1500,8 +1500,10 @@ int main(void) {
     WriteChordIni("[General]\r\nEnhanceKeys = X\r\nShiftKeys = Y\r\n");
     ConfigLoadFrom(L"obj/test/chordtest.ini");
     KeyMapInit();
-    CHECK(ModeFindByVk(VK_LMENU) == MODE_ENHANCE && ModeFindByVk('D') == MODE_ENHANCE,
-          "S: 配置里的 EnhanceKeys 被忽略 —— 增强键仍是固定的 Alt + D");
+    CHECK(ModeFindByVk(VK_LMENU) == MODE_ENHANCE,
+          "S: 配置里的 EnhanceKeys 被忽略 —— 增强键仍是固定的 Alt");
+    CHECK(ModeFindByVk('D') == -1,
+          "S: D 已不是增强键（ModeFindByVk 查不到）");
     CHECK(ModeFindByVk('F') == MODE_SHIFT, "S: 选区键仍是固定的 F");
     CHECK(ModeFindByVk('X') == -1 && ModeFindByVk('Y') == -1,
           "S: 配置里写的 X / Y 不会变成激活键");
@@ -1513,16 +1515,18 @@ int main(void) {
     Key('J', FALSE); Pump(2);                     /* 短点：增强模式 -> 补齐到 3 次 */
     KeyAlt(VK_LMENU, FALSE); Pump(2);
     END_SCENE();
-    CHECK(CountVk(VK_LEFT) == 3, "S: 增强键仍是 Alt+D：C+Alt+J 补齐到 3 次左键");
+    CHECK(CountVk(VK_LEFT) == 3, "S: 增强键是 Alt：C+Alt+J 补齐到 3 次左键");
 
     Reset();
     Key(CLI_CAPS, TRUE); Pump(2);
-    Key('D', TRUE); Pump(2);                      /* D 同样是固定的增强键 */
+    Key('D', TRUE); Pump(2);                      /* D 已不是增强键 */
     Key('J', TRUE);  Pump(2);
-    Key('J', FALSE); Pump(2);
+    Key('J', FALSE); Pump(2);                     /* 普通点按：不补齐 */
     Key('D', FALSE); Pump(2);
     END_SCENE();
-    CHECK(CountVk(VK_LEFT) == 3, "S: C+D+J 同样补齐到 3 次左键（D 仍是增强键）");
+    /* D 不再进入增强模式：C+D+J 就是普通的一次左键。Caps 会话里 D 本身作为
+       未映射键被屏蔽（不下发给前台），但它也不再影响后续触发键的发送。 */
+    CHECK(CountVk(VK_LEFT) == 1, "S: C+D+J 只发 1 次左键（D 不再触发增强补齐）");
 
     /* 复位默认键位（别给以后新增的场景留坑） */
     ConfigLoadFrom(L"obj/test/__absent__.ini");
