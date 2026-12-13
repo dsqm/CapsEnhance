@@ -7,6 +7,7 @@
    尤其是视觉边界与窗口边界的 delta 换算，单测（纯 RECT）覆盖不到。
 
    产物全部落在本目录（obj/smoke），不碰 bin 下的真配置。 */
+
 #include "../src/cap.h"
 #include "winsize.h"
 #include "winsize_store.h"
@@ -267,6 +268,26 @@ int wmain(void) {
     }
 
     TstCheckAbort();
+
+    /* ④b 记录损坏：名字在、值坏 —— 还原必须报"损坏"，而不是"没设置" */
+    {
+        WCHAR exe2[WINSIZE_NAME_MAX] = L"";
+        if (WinSizePickExe(target, exe2, WINSIZE_NAME_MAX)) {
+            FILE* fp = NULL;
+            if (_wfopen_s(&fp, WinSizeStorePath(), L"wb") == 0 && fp) {
+                char body[512];
+                sprintf_s(body, sizeof(body),
+                          "[WindowSize]\r\n%ls = 1.0,2.0,abc\r\n", exe2);
+                fwrite(body, 1, strlen(body), fp);
+                fclose(fp);
+            }
+            WinSizeStoreReloadIfChanged();
+            g_toasts = 0;
+            WinSizeRun(pt, FALSE);
+            Check(g_toasts == 1 && wcsstr(g_lastTitle, L"该窗口的记录已损坏") != NULL,
+                  L"记录损坏：提示「该窗口的记录已损坏」而不是「未设置」");
+        }
+    }
 
     /* ④ 没存过：删掉记忆表再还原 */
     DeleteFileW(WinSizeStorePath());

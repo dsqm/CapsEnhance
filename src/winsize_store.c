@@ -406,6 +406,34 @@ static BOOL FieldToRect(FieldSpan f, RECT* out) {
 
 /* 一行：`名字 = 12 个字段`。顺序与 FormatEntryLine 一一对应；
    少于 12 段 / 任一必填非法 -> 整行 FALSE（由调用方逐行跳过）。 */
+/* 值部分：9 个字段按固定顺序解析。任何一个非法就返回 FALSE —— 由调用方
+   把整行降级成"损坏条目"（名字留下、原文保留），而不是把这个程序从表里抹掉。 */
+static BOOL ParseValues(const FieldSpan* f, int nf, WinSizeEntry* e) {
+    if (nf < WINSIZE_FIELDS) return FALSE;
+    int n = 0;
+    if (!FieldToPct(f[0], &e->left)) return FALSE;
+    if (!FieldToPct(f[1], &e->top)) return FALSE;
+    if (!FieldToInt(f[2], &n) || n <= 0 || n > WINSIZE_DIP_MAX) return FALSE;
+    e->wDip = n;
+    if (!FieldToInt(f[3], &n) || n <= 0 || n > WINSIZE_DIP_MAX) return FALSE;
+    e->hDip = n;
+    if (!FieldToInt(f[4], &n) || n < 0 || n > 10000) return FALSE;
+    e->dpi = n;
+    if (!FieldToInt(f[5], &n) || (n != 0 && n != 1)) return FALSE;
+    e->maximized = n;
+    if (!FieldToString(f[6], e->cls, WINSIZE_CLASS_MAX)) return FALSE;
+    if (!FieldToRect(f[7], &e->work)) return FALSE;
+    if (!FieldToSavedAt(f[8], &e->savedAt)) return FALSE;
+    return TRUE;
+}
+
+/* 一行：`名字 = 9 个字段`。
+   两种结果：
+     · 值全部合法 -> 正常条目；
+     · 名字能取出来、但值有毛病（字段不够 / 数字非法 / 工作区不是四段）——
+       记为 **损坏条目**：名字留下、原文原样保存，还原时据此报警，写回时照抄。
+       这样"文件坏了"不会伪装成"这个窗口没存过"。
+   名字都取不出来的行（注释、段头、乱码、超长名字）仍然整行跳过。 */
 static BOOL ParseEntryLine(const WCHAR* line, WinSizeEntry* out) {
     if (!line || !out) return FALSE;
     const WCHAR* p = line;
@@ -423,32 +451,24 @@ static BOOL ParseEntryLine(const WCHAR* line, WinSizeEntry* out) {
     size_t nlen = (size_t)(ne - ns);
     if (nlen == 0 || nlen >= WINSIZE_NAME_MAX) return FALSE;
 
-    FieldSpan f[WINSIZE_SPLIT_MAX];
-    const int nf = SplitFields(eq + 1, f, WINSIZE_SPLIT_MAX);
-    if (nf < WINSIZE_FIELDS) return FALSE;
-
     WinSizeEntry e;
     memset(&e, 0, sizeof(e));
     wcsncpy_s(e.name, WINSIZE_NAME_MAX, ns, nlen);
 
-    int n = 0;
-    if (!FieldToPct(f[0], &e.left)) return FALSE;
-    if (!FieldToPct(f[1], &e.top)) return FALSE;
-
-    if (!FieldToInt(f[2], &n) || n <= 0 || n > WINSIZE_DIP_MAX) return FALSE;
-    e.wDip = n;
-    if (!FieldToInt(f[3], &n) || n <= 0 || n > WINSIZE_DIP_MAX) return FALSE;
-    e.hDip = n;
-
-    if (!FieldToInt(f[4], &n) || n < 0 || n > 10000) return FALSE;
-    e.dpi = n;
-    if (!FieldToInt(f[5], &n) || (n != 0 && n != 1)) return FALSE;
-    e.maximized = n;
-
-    if (!FieldToString(f[6], e.cls, WINSIZE_CLASS_MAX)) return FALSE;
-    if (!FieldToRect(f[7], &e.work)) return FALSE;
-    if (!FieldToSavedAt(f[8], &e.savedAt)) return FALSE;
-
+    FieldSpan f[WINSIZE_SPLIT_MAX];
+    const int nf = SplitFields(eq + 1, f, WINSIZE_SPLIT_MAX);
+    if (!ParseValues(f, nf, &e)) {
+        /* 损坏条目：原文（去掉首尾空白）必须装得下，否则连"照抄"都做不到，
+           只能当坏行跳过 —— 保留半行会让下一次读取把它读成另一条记录。 */
+        const WCHAR* rs = line;
+        while (*rs == L' ' || *rs == L'\t') rs++;
+        size_t rl = wcslen(rs);
+        while (rl > 0 && (rs[rl - 1] == L' ' || rs[rl - 1] == L'\t' ||
+                          rs[rl - 1] == L'\r' || rs[rl - 1] == L'\n')) rl--;
+        if (rl == 0 || rl >= WINSIZE_RAW_MAX) return FALSE;
+        wcsncpy_s(e.raw, WINSIZE_RAW_MAX, rs, rl);
+        e.broken = TRUE;
+    }
     *out = e;
     return TRUE;
 }
@@ -461,9 +481,17 @@ static void FormatPct(int v, WCHAR* out, int cap) {
 }
 
 /* 一条 entry -> 一行文本（不含行尾）。返回长度，0 = 失败。
+   损坏条目直接照抄原文（不尝试修复：用户手改的痕迹原样留着，等重新抓取覆盖）。
    字段顺序即文件格式（见 SplitFields 上方的说明）。 */
 static int FormatEntryLine(const WinSizeEntry* e, WCHAR* out, int cap) {
     if (!e || !out || cap <= 0) return 0;
+    if (e->broken) {
+        size_t n = wcslen(e->raw);
+        if (n == 0 || n >= (size_t)cap) return 0;
+        wmemcpy(out, e->raw, n);
+        out[n] = 0;
+        return (int)n;
+    }
     WCHAR l[16], t[16];
     FormatPct(e->left, l, (int)_countof(l));
     FormatPct(e->top,  t, (int)_countof(t));
@@ -766,6 +794,11 @@ static BOOL EntryValid(const WinSizeEntry* e) {
     if (!e) return FALSE;
     size_t len = wcsnlen(e->name, WINSIZE_NAME_MAX);
     if (len == 0 || len >= WINSIZE_NAME_MAX) return FALSE;
+    /* 损坏条目：值不可用，但名字与原文必须完好（写回照抄）。 */
+    if (e->broken) {
+        size_t rl = wcsnlen(e->raw, WINSIZE_RAW_MAX);
+        return rl > 0 && rl < WINSIZE_RAW_MAX;
+    }
     if (e->left < -WINSIZE_POS_LIMIT || e->left > WINSIZE_POS_LIMIT) return FALSE;
     if (e->top  < -WINSIZE_POS_LIMIT || e->top  > WINSIZE_POS_LIMIT) return FALSE;
     if (e->wDip <= 0 || e->wDip > WINSIZE_DIP_MAX) return FALSE;

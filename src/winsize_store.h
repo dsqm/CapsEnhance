@@ -28,6 +28,7 @@
 #define WINSIZE_RATIO_SCALE 1000            /* 位置比例分母：千分比              */
 #define WINSIZE_POS_LIMIT   20000           /* ±2000%（千分比）之外的数视为非法  */
 #define WINSIZE_DIP_MAX     100000          /* DIP 尺寸的合理上限                */
+#define WINSIZE_RAW_MAX     384             /* 损坏行原文上限（含结尾 0）        */
 
 typedef struct {
     WCHAR     name[WINSIZE_NAME_MAX];       /* exe 名（文件里的键）              */
@@ -38,6 +39,8 @@ typedef struct {
     WCHAR     cls[WINSIZE_CLASS_MAX];       /* 窗口类名（快照）                  */
     RECT      work;                         /* 保存时该屏工作区（快照）          */
     long long savedAt;                      /* Unix 秒                           */
+    BOOL      broken;                       /* 名字在、值坏了：这条记录不可用     */
+    WCHAR     raw[WINSIZE_RAW_MAX];         /* 损坏行的原始文本（写回时照抄）     */
 } WinSizeEntry;
 
 /* ---------- 纯几何（单测直接断言，不碰真实窗口） ---------- */

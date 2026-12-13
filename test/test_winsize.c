@@ -5,8 +5,8 @@
 
    要钉住的几类事（都是改一行就可能悄悄坏掉的）：
      ① 一行式往返：合法行 -> 解析 -> 再格式化，字符串一字不差；
-     ② 读取容错：BOM / CRLF & LF / 小写段名 / 两侧空格 / 坏行逐条跳过；
-        `[WindowSize]` 之外的段不读；
+   ② 读取容错：BOM / CRLF & LF / 小写段名 / 两侧空格 / 坏行逐条跳过；
+      名字在而值坏的行记成「损坏条目」并保留原文（还原时据此报警），写回照抄；
      ③ 几何：同屏同 DPI 往返误差 ≤1px；跨 DPI 按 DIP 等比换算；
      ④ 夹紧：尺寸超工作区 95% 压到 95%、DIP 很小时按 100 DIP 下限放大、
         位置越界时整窗夹回工作区；
@@ -168,9 +168,10 @@ int main(void) {
         EXPECT(WriteRaw(body), "写一份带 BOM / 大小写段名 / 坏行 / 别的段的原始文件");
         WinSizeStoreReloadIfChanged();
 
-        EXPECT(WinSizeStoreCount() == 3, "只留下 3 条合法行，坏行逐条跳过");
+        /* 8 条名字在、值坏的行 -> 损坏条目（不再当成"没存过"）；其余 3 条正常。 */
+        EXPECT(WinSizeStoreCount() == 11, "3 条正常 + 8 条损坏条目，乱码行照旧跳过");
         const WinSizeEntry* c = WinSizeStoreFind(L"CHROME.EXE");
-        EXPECT(c && c->left == 83 && c->top == 42 &&
+        EXPECT(c && !c->broken && c->left == 83 && c->top == 42 &&
                c->wDip == 1200 && c->hDip == 800 &&
                c->dpi == 175 && c->maximized == 1 &&
                wcscmp(c->cls, L"Chrome_WidgetWin_1") == 0 &&
@@ -183,14 +184,38 @@ int main(void) {
         const WinSizeEntry* x = WinSizeStoreFind(L"extra.exe");
         EXPECT(x && x->wDip == 700 && x->hDip == 500 && x->savedAt == 111,
                "LF 行尾与多余字段：前 9 个照常读");
-        EXPECT(WinSizeStoreFind(L"notepad.exe") == NULL, "少于 9 个字段的行被跳过");
-        EXPECT(WinSizeStoreFind(L"bad1.exe") == NULL, "非数字宽度被跳过");
-        EXPECT(WinSizeStoreFind(L"bad2.exe") == NULL, "比例越界被跳过");
-        EXPECT(WinSizeStoreFind(L"bad3.exe") == NULL, "宽为 0 被跳过");
-        EXPECT(WinSizeStoreFind(L"bad4.exe") == NULL, "高为 0 被跳过");
-        EXPECT(WinSizeStoreFind(L"bad5.exe") == NULL, "最大化非 0/1 被跳过");
-        EXPECT(WinSizeStoreFind(L"bad6.exe") == NULL, "工作区 l:t:r:b 坏格式被跳过");
-        EXPECT(WinSizeStoreFind(L"bad7.exe") == NULL, "空的数字字段被跳过");
+
+        const WCHAR* brokenNames[] = { L"notepad.exe", L"bad1.exe", L"bad2.exe",
+                                       L"bad3.exe", L"bad4.exe", L"bad5.exe",
+                                       L"bad6.exe", L"bad7.exe" };
+        int brokenOk = 0;
+        for (int i = 0; i < (int)(_countof(brokenNames)); i++) {
+            const WinSizeEntry* b = WinSizeStoreFind(brokenNames[i]);
+            if (b && b->broken && b->raw[0]) brokenOk++;
+        }
+        EXPECT(brokenOk == 8, "字段不够 / 数字非法 / 工作区坏：都被记成损坏条目并保留原文");
+        const WinSizeEntry* raw = WinSizeStoreFind(L"bad1.exe");
+        EXPECT(raw && wcscmp(raw->raw, L"bad1.exe = 1.0,2.0,abc,480,96,0,x,0:0:1:1,123") == 0,
+               "损坏条目的原文去掉两侧空白后原样保留");
+        EXPECT(WinSizeStoreFind(L"other.exe") == NULL, "[WindowSize] 之外的段不读");
+
+        /* 写回：损坏行原样照抄；用正常数据覆盖同名条目后损坏标记消失 */
+        WinSizeEntry ok;
+        memset(&ok, 0, sizeof(ok));
+        wcscpy_s(ok.name, WINSIZE_NAME_MAX, L"new.exe");
+        ok.left = 10; ok.top = 20; ok.wDip = 300; ok.hDip = 200; ok.savedAt = 42;
+        EXPECT(WinSizeStorePut(&ok), "Put 一条正常记录（触发整表写回）");
+        char text2[16384];
+        EXPECT(ReadRaw(text2, (int)sizeof(text2)) &&
+               strstr(text2, "bad1.exe = 1.0,2.0,abc,480,96,0,x,0:0:1:1,123") != NULL,
+               "写回时损坏行原样照抄");
+        WinSizeEntry fix = ok;
+        wcscpy_s(fix.name, WINSIZE_NAME_MAX, L"bad1.exe");
+        fix.wDip = 640; fix.hDip = 480;
+        EXPECT(WinSizeStorePut(&fix), "Put 覆盖损坏条目");
+        const WinSizeEntry* fx = WinSizeStoreFind(L"bad1.exe");
+        EXPECT(fx && !fx->broken && fx->wDip == 640 && fx->hDip == 480,
+               "覆盖后损坏标记消失、值已更新");
         EXPECT(WinSizeStoreFind(L"other.exe") == NULL, "[WindowSize] 之外的段不读");
     }
 printf("winsize_store: 几何往返 / 跨 DPI\n");

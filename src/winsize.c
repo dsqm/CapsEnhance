@@ -134,6 +134,17 @@ static void DoRestore(HWND h, const WCHAR* exe) {
         }
         return;
     }
+    /* 名字在、值坏了：这与"没存过"是两回事，必须分开报 —— 否则用户会以为
+       自己从没保存过，反复重按也修不好。 */
+    if (e->broken) {
+        ToastShow(TRUE, L"该窗口的记录已损坏", exe, L"请重新保存一次（Caps + Alt + D）");
+        if (g_recording.load()) {
+            char name[128];
+            NameToAnsi(exe, name, (int)sizeof(name));
+            CapLog("  [窗口大小] 还原跳过：%s 的记录已损坏", name[0] ? name : "?");
+        }
+        return;
+    }
     WinSizeEntry mem = *e;      /* 只读快照：后面重试不再碰表 */
 
     /* 最大化/最小化先还原：最大化窗口的位置由系统按屏算，最小化窗口的

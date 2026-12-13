@@ -632,6 +632,8 @@ static BOOL WsSameAsBase(void) {
         if (a->savedAt != b->savedAt) return FALSE;
         if (a->left != b->left || a->top != b->top) return FALSE;
         if (a->wDip != b->wDip || a->hDip != b->hDip) return FALSE;
+        if (a->broken != b->broken) return FALSE;
+        if (a->broken && wcscmp(a->raw, b->raw) != 0) return FALSE;
     }
     return TRUE;
 }
@@ -884,6 +886,16 @@ static void WsDrawRow(const DRAWITEMSTRUCT* di) {
         DrawTextW(di->hDC, txt, -1, &tr, fmt | DT_LEFT | DT_END_ELLIPSIS);
     } else {
         const WinSizeEntry* e = &g_ws[idx];
+
+        /* 损坏条目：值不可用，只画名字 + 一句标注（灰字由上面的 SetTextColor 决定）。 */
+        if (e->broken) {
+            RECT br = { left + xs[0], rc.top, left + rights[WS_COL_N - 1], rc.bottom };
+            WCHAR tag[96];
+            _snwprintf_s(tag, _countof(tag), _TRUNCATE, L"%s（数据损坏）", e->name);
+            DrawTextW(di->hDC, tag, -1, &br, fmt | DT_LEFT | DT_END_ELLIPSIS);
+            SelectObject(di->hDC, of);   /* 早退也要把字体还回去 */
+            return;
+        }
         WCHAR buf[32];
         RECT tr;
         tr.top = rc.top;
@@ -1004,13 +1016,16 @@ static void WsSyncButtons(void) {
     EnableWindow(Ctl(IDC_WS_PICK),  has);
     EnableWindow(Ctl(IDC_WS_DEL),   sel);
     EnableWindow(Ctl(IDC_WS_CLEAR), has);
-    for (int i = 0; i < WS_EDGE_N; i++) EnableWindow(WsEdit(i), sel);
+    /* 损坏条目：四个输入框保持禁用（改成什么都救不回来，重新抓取才算修） */
+    BOOL editable = sel && !g_ws[g_wsSel].broken;
+    for (int i = 0; i < WS_EDGE_N; i++) EnableWindow(WsEdit(i), editable);
 }
 
 /* 选中项 -> 四个输入框 + 保存时间。写控件期间屏蔽 EN_CHANGE（见 g_wsFilling）。 */
 static void WsFillFields(void) {
     g_wsFilling = TRUE;
-    BOOL has = (g_wsSel >= 0 && g_wsSel < g_wsN);
+    /* 损坏条目没有可编辑的值：四个框留空、换算显示 "—"。 */
+    BOOL has = (g_wsSel >= 0 && g_wsSel < g_wsN && !g_ws[g_wsSel].broken);
     WCHAR v[16] = L"";
     if (has) WsFormatPct(g_ws[g_wsSel].left, v, _countof(v));
     SetWindowTextW(WsEdit(0), v);
