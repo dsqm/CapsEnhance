@@ -20,6 +20,7 @@
    ============================================================ */
 #include "cap.h"
 #include "auto.h"
+#include "test_sandbox.h"   /* 左上角小窗 + 沙盒横幅 + Esc 中止（会真的注入/抢前台） */
 #include <stdio.h>
 #include <wchar.h>
 #include <stdarg.h>
@@ -164,30 +165,20 @@ static BOOL BringFront(HWND h) {
     return ok;
 }
 
-/* 泵一段时间消息：SendInput 注入的键要经消息队列才到窗口 */
+/* 泵一段时间消息：SendInput 注入的键要经消息队列才到窗口。
+   走沙盒的泵：顺带轮询 Esc（被按过就立刻收尾并以退出码 3 结束）。 */
 static void Pump(int ms) {
-    ULONGLONG end = GetTickCount64() + (ULONGLONG)ms;
-    MSG m;
-    while (GetTickCount64() < end) {
-        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
-            TranslateMessage(&m);
-            DispatchMessageW(&m);
-        }
-        Sleep(5);
-    }
+    TstSandboxPump(ms);
+    TstCheckAbort();
 }
 
 /* 泵到新收到 n 个按键或超时，返回实际收到的个数 */
 static int PumpFor(int n, int ms) {
     int base = g_kd;
     ULONGLONG end = GetTickCount64() + (ULONGLONG)ms;
-    MSG m;
     while (g_kd - base < n && GetTickCount64() < end) {
-        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
-            TranslateMessage(&m);
-            DispatchMessageW(&m);
-        }
-        Sleep(5);
+        TstSandboxPump(5);
+        TstCheckAbort();
     }
     return g_kd - base;
 }
@@ -202,15 +193,35 @@ static int fails = 0;
                        (int)(GetForegroundWindow() == h)); TfAddFail(name); fails++; } } while (0)
 
 int main(void) {
+    /* 本测真的注入方向键并抢前台：先开沙盒（左上角横幅 + 记住现场）。
+       横幅建不出来（无交互桌面）就跳过，别把用户会话搅乱。 */
+    if (!TstSandboxOpen(L"按词跳转（真实注入）")) {
+        printf("  [SKIP] 测试沙盒横幅建不出来（需交互桌面），跳过\n");
+        return 0;
+    }
+
     WNDCLASSW wc = {0};
     wc.lpfnWndProc   = SciProc;
     wc.hInstance     = GetModuleHandleW(NULL);
     wc.lpszClassName = L"Scintilla";          /* 必须让 IsScintilla 认出来 */
-    if (!RegisterClassW(&wc)) { printf("RegisterClass failed\n"); return 2; }
+    if (!RegisterClassW(&wc)) {
+        printf("RegisterClass failed\n");
+        TstSandboxClose();
+        return 2;
+    }
 
-    HWND h = CreateWindowW(L"Scintilla", L"SciTest", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                           40, 40, 420, 220, NULL, NULL, wc.hInstance, NULL);
-    if (!h) { printf("CreateWindow failed\n"); return 2; }
+    /* 小窗、贴左上角（横幅下面一格）：够跑通通道即可，不占用户桌面。 */
+    RECT rc;
+    TstCornerRect(320, 180, 1, &rc);
+    HWND h = CreateWindowW(L"Scintilla", L"CapsEnhance 测试 - Scintilla",
+                           WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                           rc.left, rc.top, 320, 180,
+                           NULL, NULL, wc.hInstance, NULL);
+    if (!h) {
+        printf("CreateWindow failed\n");
+        TstSandboxClose();
+        return 2;
+    }
     ShowWindow(h, SW_SHOW);
     BringFront(h);
     SetFocus(h);
@@ -218,8 +229,15 @@ int main(void) {
 
     if (GetForegroundWindow() != h) {
         printf("  [SKIP] 拿不到前台窗口，跳过（需交互桌面）\n");
+        TstSandboxClose();
         return 0;
     }
+
+    /* 子控件宽度跟着父窗口收（320 外宽 -> 客户区约 304），别越界。 */
+    RECT cr;
+    GetClientRect(h, &cr);
+    int cw = (int)(cr.right - cr.left) - 20;
+    if (cw < 120) cw = 120;
 
     /* ---- A. 长中文串：走直接置位（步数 9 >= DIRECT_JUMP_MIN），验证 UTF-8 字节换算 ----
        这是一个测试句子 = 8 汉字(24字节) + 空格，UTF-16 目标下标 = 9 */
@@ -276,6 +294,7 @@ int main(void) {
     Pump(50);
     {
         for (int i = 0; i < 5; i++) {
+            TstCheckAbort();          /* 注入之间也给 Esc 留出口 */
             INPUT d, u;
             memset(&d, 0, sizeof(d));
             d.type = INPUT_KEYBOARD;
@@ -296,7 +315,7 @@ int main(void) {
     {
         HWND e = CreateWindowW(L"EDIT", L"hello world foo bar",
                                WS_CHILD | WS_VISIBLE | ES_LEFT | ES_AUTOHSCROLL,
-                               10, 10, 380, 28, h, NULL, wc.hInstance, NULL);
+                               10, 10, cw, 28, h, NULL, wc.hInstance, NULL);
         SendMessageW(e, EM_SETSEL, 0, 0);
         SetFocus(e);
         Pump(150);
@@ -328,7 +347,7 @@ int main(void) {
 
         HWND em = CreateWindowW(L"EmEditorView", L"EmTest",
                                 WS_CHILD | WS_VISIBLE | WS_BORDER,
-                                10, 40, 380, 28, h, NULL, ec.hInstance, NULL);
+                                10, 50, cw, 28, h, NULL, ec.hInstance, NULL);
         if (!em) {
             printf("  [FAIL] 假 EmEditorView 窗口创建失败\n");
             fails++;
@@ -388,5 +407,6 @@ int main(void) {
 
     TfSummary(fails);
     DestroyWindow(h);
+    TstSandboxClose();   /* 正常结束也走同一套收尾：还原光标与原来的前台窗口 */
     return fails;
 }

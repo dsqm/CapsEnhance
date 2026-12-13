@@ -41,6 +41,7 @@
    ============================================================ */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "test_sandbox.h"   /* 左上角小窗 + 沙盒横幅 + Esc 中止（本探针也会抢前台） */
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
@@ -73,6 +74,8 @@ static BOOL  g_hookOk = FALSE;                  /* 计数钩子是否装上（�
 static WCHAR g_outPath[MAX_PATH] = L"";
 static HWND  g_hwnd = NULL;
 static HHOOK g_hook = NULL;
+static BOOL  g_done = FALSE;                    /* 窗口已销毁：主循环收摊 */
+static BOOL  g_esc  = FALSE;                    /* 窗口内有焦点时按的 Esc */
 
 /* 只读计数钩子：不做任何决策、不吞任何事件（一律 CallNextHookEx）。
    CapsEnhance 的钩子被跳过时这里仍能记到 —— 这正是拿它当旁证的理由。 */
@@ -167,7 +170,7 @@ static void RefreshTitle(void) {
                             name, (int)sizeof(name), NULL, NULL);
     }
     _snprintf_s(a, sizeof(a), _TRUNCATE,
-        "wheelprobe | 本窗口 纵 %d 条/%d 横 %d 条/%d | 物理纵 %d 注入纵 %d | 慢泵 %ldms | 落盘: %s",
+        "CapsEnhance 测试 - 滚轮探针 | 本窗口 纵 %d 条/%d 横 %d 条/%d | 物理纵 %d 注入纵 %d | 慢泵 %ldms | 落盘: %s",
         g_msgV, g_msgVSum, g_msgH, g_msgHSum, g_hkPhysV, g_hkInjV, g_slowMs, name);
     MultiByteToWideChar(CP_UTF8, 0, a, -1, w, 1024);
     SetWindowTextW(g_hwnd, w);
@@ -216,7 +219,7 @@ static LRESULT CALLBACK ProbeProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_KEYDOWN:
-        if (w == VK_ESCAPE) { DestroyWindow(h); return 0; }
+        if (w == VK_ESCAPE) { g_esc = TRUE; DestroyWindow(h); return 0; }
         break;
     case WM_TIMER:
         if (w == 2) {                     /* 慢刷：标题 + 落盘（见滚轮分支的说明） */
@@ -232,7 +235,7 @@ static LRESULT CALLBACK ProbeProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_DESTROY:
         if (g_hook) { UnhookWindowsHookEx(g_hook); g_hook = NULL; }
         WriteOut(TRUE);
-        PostQuitMessage(0);
+        g_done = TRUE;
         return 0;
     }
     return DefWindowProcW(h, m, w, l);
@@ -274,19 +277,30 @@ int main(int argc, char** argv) {
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     if (!RegisterClassW(&wc)) return 2;
 
-    /* 落在主显示器工作区中央：这样"光标移进去就滚"与"悬停滚动"两条路都能命中 */
-    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-    int ww = 560, wh = 300;
-    int x = (sw - ww) / 2, y = (sh - wh) / 2;
-    g_hwnd = CreateWindowExW(WS_EX_TOPMOST, PROBE_CLASS, L"wheelprobe",
+    /* 先开沙盒：横幅占左上角 slot 0，本窗口排下一格（≤320×200）。
+       建不出横幅就退出 —— 探针本来就要占前台，没有沙盒不收尾更糟。 */
+    if (!TstSandboxOpen(L"滚轮探针")) {
+        fputs("[error] 测试沙盒横幅建不出来（需交互桌面）\r\n", stderr);
+        return 2;
+    }
+
+    /* 落在左上角（不再占屏幕中央），小窗即可：滚轮消息照样落进来 */
+    RECT wrc;
+    TstCornerRect(320, 200, 1, &wrc);
+    g_hwnd = CreateWindowExW(WS_EX_TOPMOST, PROBE_CLASS,
+                             L"CapsEnhance 测试 - 滚轮探针",
                              WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-                             x, y, ww, wh, NULL, NULL, hi, NULL);
-    if (!g_hwnd) return 3;
+                             wrc.left, wrc.top, 320, 200, NULL, NULL, hi, NULL);
+    if (!g_hwnd) { TstSandboxClose(); return 3; }
 
     /* 滚轮消息落到"光标下的窗口"（默认开着"悬停滚动"）或"前台窗口"，
-       两条都铺上：置顶 + 抢前台 + 把光标挪到窗口中心。 */
-    SetForegroundWindow(g_hwnd);
-    SetCursorPos(x + ww / 2, y + wh / 2);
+       两条都铺上：置顶 + 抢前台 + **收键盘焦点** + 把光标挪到窗口中心
+       （收尾会还原）。焦点不能省：系统关掉"悬停滚动"时滚轮只发给焦点窗口，
+       本探针就什么也收不到了。抢前台复用沙盒那套 SetForegroundWindow +
+       AttachThreadInput 兜底，别另写一套。 */
+    TstBringFront(g_hwnd);
+    SetFocus(g_hwnd);
+    SetCursorPos((wrc.left + wrc.right) / 2, (wrc.top + wrc.bottom) / 2);
 
     g_hook = SetWindowsHookExW(WH_MOUSE_LL, CountProc, hi, 0);
     g_hookOk = (g_hook != NULL);
@@ -299,10 +313,14 @@ int main(int argc, char** argv) {
     RefreshTitle();
     WriteOut(FALSE);                     /* 先把"还没滚"的初始汇总落一份，文件一开就有 */
 
-    MSG msg;
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+    /* 不用阻塞的 GetMessage：沙盒的泵每 ~15ms 轮询一次 Esc，窗口没焦点时也能中止。
+       Esc 中止 = 退出码 3（test_chord 据此判"用户中止"而不是断言失败）。 */
+    int rc = 0;
+    for (;;) {
+        TstSandboxPump(50);
+        if (TstSandboxAborted() || g_esc) { rc = TST_ABORT_EXIT; break; }
+        if (g_done) break;
     }
-    return 0;
+    TstSandboxClose();
+    return rc;
 }

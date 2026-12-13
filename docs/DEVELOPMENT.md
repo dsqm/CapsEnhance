@@ -1324,8 +1324,28 @@ locale 只认 ASCII），进程名带全角括号时 `_s` 变体会把整行清�
 | `test\build_keytest.bat` | 诊断工具：`keytest`（按键投递实测）、`uiprobe`（UIA 逐步探测）、`memtest`（UIA 内存压测）、`restarttest`（重启握手 + 单实例）、`traymemtest`（托盘菜单内存定位）、`logsmoke`（日志轮转）、`ilcheck`（打印各进程完整性级别）、`lowrun`（借 shell 令牌以普通权限启动任意程序）、`wspset`（WPS 直接置位三招实测：以普通权限跑 `lowrun.exe obj\test\wspset.exe`） |
 | `test\build_wpsjump.bat` | WPS 通道真机检查：把 WPS 文字窗口置前直接调 `NavJump`，核对"选中的是 WPS 通道"且光标落在算出的目标上。没装 / 没开 WPS 时打印 `[SKIP]` 以 0 退出（CI 友好）。**会移动 WPS 里文档的光标**（不改内容），先存盘 |
 | `test\build_wheelprobe.bat` | 滚轮落点计数探针 `obj\test\wheelprobe.exe`：一个窗口 + 一个只读的 `WH_MOUSE_LL`，分别给出"本窗口收到的条数/delta 合计"与"物理格 / 注入格"。用于把"有时候不加速"按三段对账（见"快速滚动细节"一节）。它也是 `test_chord` 场景AK 的目标窗口 —— 那个场景不编探针就 `[SKIP]`，所以 CI 不受影响 |
+| `test\build_winsmoke.bat` | 窗口大小记忆的**真机**验收探针 `obj\test\winsmoke.exe`（手工跑，会弹窗、动光标）：拉起另一个进程的窗口 → `WinSizeRun` 保存 → 改窗口位置/大小 → 还原 → 逐边比对 DWM 视觉矩形，另外验「该窗口未设置」「没找到窗口」。单测只覆盖纯 RECT 换算，这里钉的是"视觉边界量、窗口边界写"那个 delta —— 它错了的表现就是每还原一次窗口小一圈。它也跑在测试沙盒里（Esc 可中止） |
 
 > 排障两个常用工具（都在 `obj\test\`）：`ilcheck.exe` 打印各进程完整性级别（"管理员运行附不上 WPS"就是靠它定性的）；`lowrun.exe <exe> [args]` 借 `explorer.exe` 令牌以普通权限启动任意程序。二者在 CI 里只编译、不运行。
+
+### 测试沙盒
+
+会**真的动用户会话**的测试（`test_sci` 用 `SendInput` 注入方向键并抢前台；`test_chord` 到处 `SetCursorPos`、弹探针窗口、还会把探针最大化；`wheelprobe` 被 `test_chord` 拉起后也建顶层窗口并抢前台）在开发者本机跑时会把输入抢走、光标弄得乱跳、屏幕闪。`test/test_sandbox.h` 给它们套一层"沙盒"，**头文件、每 TU 一份 static 实现**（与 `test_fails.h` 同一风格）：
+
+| 接口 | 作用 |
+| --- | --- |
+| `BOOL TstSandboxOpen(const wchar_t* name)` | 记住现场（`GetForegroundWindow` + `GetCursorPos`）并建横幅；返回 `FALSE` 表示建不出来（无交互桌面），调用方应当跳过测试并说明 |
+| `void TstSandboxClose(void)` | 销毁横幅、`SetCursorPos` 回原位置、把原来的前台窗口抬回去（`SetForegroundWindow` 失败时用 `AttachThreadInput` 兜底）；可重复调用 |
+| `BOOL TstSandboxAborted(void)` | Esc 是否被按过（粘性，不可清除） |
+| `void TstSandboxPump(int ms)` | 泵消息 + 约每 15ms 调一次 `GetAsyncKeyState(VK_ESCAPE)`；**用 `MsgWaitForMultipleObjects` 等消息而不是 `Sleep`**，否则线程不在等消息状态时系统会跳过低级钩子回调，注入事件就漏记了 |
+| `void TstCheckAbort(void)` | 已中止则 `TstSandboxClose()` + 打印 `[ABORT]` + `exit(3)` |
+| `void TstCornerRect(int w, int h, int slot, RECT* out)` | 主显示器工作区左上角的槽位：左边缘对齐、离左边缘 8px，`slot 0` 是横幅（320×72），`slot n` 按实际高度依次往下排、间隙 8px |
+
+- **窗口一律小、贴左上角**：测试窗口的尺寸/位置本来就不参与断言，把它们收进左上角既不妨碍测试，也不会盖住开发者正在看的编辑器；`slot` 顺序由各测试自己排（`test_sci` 主窗 320×180；`test_chord` 的 drag 探针 320×220、folder 探针 200×120）。参与几何断言的窗口（如 `winmove` 探针 400×300、必须真最大化的那两步）保持原尺寸与逻辑，只是把前后等待压到仍能过断言的最短。
+- **横幅**：`WS_POPUP | WS_VISIBLE`，扩展样式 `WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT`，`WM_NCHITTEST` 回 `HTTRANSPARENT`。它**看得见、但不抢前台、对鼠标透明**，不会挡住被测窗口的命中测试。两行字是 `CapsEnhance 测试沙盒：<name>` 与 `按 Esc 立即中止（结束会还原光标与前台窗口）`，字体 Microsoft YaHei UI 12px。
+- **Esc 中止与退出码 3**：Esc 只置一个粘性标志，绝不从消息回调里抛异常/长跳；由调用方在 `Pump`/关键步骤之间显式 `TstCheckAbort()`。中止路径与正常结束**共用同一套收尾**（销毁窗口、还原光标、还原前台窗口），以退出码 **3** 结束。`test\build_*.bat` 把非 0 当失败并停下整套，因此不需要改脚本的判定；`test_chord` 拉起 `wheelprobe` 的场景会读子进程退出码，3 表示用户中止，打印 `[ABORT]` 后同样以 3 退出，而不是报断言失败。
+- **用它的测试**：`test/test_sci.c`、`test/test_chord.c`、`test/wheelprobe.c`。其余测试（`dpitest` / `test_nav` / `test_config` / `test_child` / `test_copytext` / `test_plainpaste` / `test_winsize`）只做纯函数、配置解析或不可见的隐藏窗口，不碰光标/前台/注入，所以不需要沙盒。
+- **滚轮垫（`TstSandboxWheelPad`）**：沙盒横幅是 `WS_EX_NOACTIVATE | WS_EX_TRANSPARENT`，永远拿不到焦点；而引擎的"快速滚动 / 持续滚动"会用 `SendInput` **真的注入滚轮**（见 `send.c`）。滚轮消息在 Windows 上发给**焦点窗口**，Win10+ 默认的"悬停时滚动不活动窗口"还让它按**光标下的窗口**投递 —— 两条路都指不到横幅，于是测试窗口明明收进了左上角、Esc 也能中止，滚轮却仍在滚开发者前台的程序。修法是注入前调一次 `TstSandboxWheelPad()`：懒创建一个可拿焦点的 `320×96` 小窗（横幅下一格），置前 + `SetFocus` + 把光标收到中心，`DefWindowProc` 收到滚轮直接丢弃；`TstSandboxClose` 会销毁它，光标与前台仍由原有收尾还原。需要它的段落 = 所有会让引擎真正注入滚轮的场景：`test_chord` 的 N（Caps+Alt 持续滚动）、Q（快速滚动补格）、R（持续滚动状态机）、T（横向滚动）、V（横轴方向）、AK（拉起 `wheelprobe` 前，再由探针自己接管）；`wheelprobe` 自身也置前 + `SetFocus` + 收光标，两条投递路径都铺上。**焦点和光标都要收**：只收其中一个，在"悬停滚动"开关的不同状态下仍会漏。
 
 **CI（`.github/workflows/ci.yml`）**：push / PR 时在 `windows-latest` 依次执行——单测集成（`build_nav` + `build_test`）→ Debug CRT 堆越界守卫（`build_dbg`）→ 诊断工具构建 → 静态分析（`build_analyze`）→ 进程级检查（`restarttest`、`logsmoke`）→ WPS 通道编译 + 真机检查（无 WPS 自动跳过）→ `build.bat` 编译并上传 exe artifact。
 

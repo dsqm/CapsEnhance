@@ -49,6 +49,7 @@ static void ResetImeRec(void) {
 #include "act.c"       /* 动作实际由执行线程完成：本测试要能起/停/等它 */
 #include <stdio.h>
 #include "test_fails.h"   /* 失败项清单：汇总时再列一遍，省得往上翻 */
+#include "test_sandbox.h" /* 左上角横幅 + 小窗槽位 + Esc 中止（本测会动光标/前台） */
 
 /* 场景AO 用：把"系统里的 CapsLock 锁定状态"换成可控值。
    真去切系统 CapsLock 会把跑测试的人的键盘锁成大写，所以 main.c 留了
@@ -377,15 +378,25 @@ static void SinkWait(int ms) {
     while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE))
         DispatchMessageW(&m);
 }
+/* 场景AK 拉起的滚轮探针进程句柄。
+   为什么要在这里盯着它：探针自己也接了沙盒，按 Esc 时它会先收尾、以自己的
+   "打开时现场"还原光标/前台 —— 那份现场是**测试中途**的状态。若父进程不等它
+   就抢先还原，父子两次还原的顺序会决定最终落在哪儿（实测会落到测试中途的
+   光标与前台窗口）。等子进程退出后再由父进程还原，最终状态才是跑测试之前的。 */
+static HANDLE g_probeProc = NULL;
+
 /* 只泵消息，不等待执行线程：时序敏感的场景（"按下后马上抬手"）靠它 ——
    一旦在这里等执行线程，异步发送的完成时刻就被改了，测的东西也变了。
    需要等发送做完时，在断言前单独调 Drain()。
-   用 SinkWait 而不是 Sleep：要一直在"等消息"状态，钩子才不会漏记注入事件。 */
+   用 SinkWait 而不是 Sleep：要一直在"等消息"状态，钩子才不会漏记注入事件。
+   沙盒的泵同样用 MsgWaitForMultipleObjects（内部），并顺带轮询 Esc ——
+   任何场景中途按 Esc 都能立刻收尾退出，不必等它跑到下一个场景。 */
 static void Pump(int ms) {
-    ULONGLONG end = GetTickCount64() + ms;
-    while (GetTickCount64() < end)
-        SinkWait(1);
+    TstSandboxPump(ms);
     Sink();   /* 收尾：把压着的 TIMER 也处理掉 */
+    if (TstSandboxAborted() && g_probeProc)
+        WaitForSingleObject(g_probeProc, 2000);   /* 让子进程先走完自己的收尾 */
+    TstCheckAbort();
 }
 
 /* 等执行线程把当前场景的动作做完，并把注入事件"看全"。 */
@@ -632,6 +643,13 @@ static LRESULT CALLBACK MoveProbeProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 int main(void) {
+    /* 本测会四处 SetCursorPos、弹探针窗口、还会把探针最大化：先进沙盒
+       （左上角横幅 + 记住光标与前台窗口），跑完或按 Esc 都从同一条路还原。 */
+    if (!TstSandboxOpen(L"和弦引擎")) {
+        printf("  [SKIP] 测试沙盒横幅建不出来（需交互桌面），跳过\n");
+        return 0;
+    }
+
     g_state.paused = FALSE;
     SetWindowsHookExW(WH_KEYBOARD_LL, CapProc, GetModuleHandleW(NULL), 0);
     /* 滚轮注入计数（场景Q/T）：只计数，不做任何决策 */
@@ -935,6 +953,9 @@ int main(void) {
        LLMHF_INJECTED 守卫被删掉，真挂链上会让注入事件自我放大成风暴。
        直接调用它喂"硬件事件"/"注入事件"两条路径，都能确定性地覆盖到。 */
     Reset();
+    /* 滚轮发给焦点窗口（Win10+ 悬停时还按光标下窗口）：先把两者收进沙盒，
+       后面任何一步真注入的滚轮都不会落到开发者正在用的程序上（见 test_sandbox.h）。 */
+    TstSandboxWheelPad();
     int d = 0, mul = 0;
 
     Key(CLI_CAPS, FALSE); Pump(2);       /* 先确保未按 C 的基线 */
@@ -1033,6 +1054,15 @@ int main(void) {
        左右各来一次（净滚动量为 0），避免测试真的把光标下的窗口滚走。 */
     Reset();
     Pump(150); Sink();                   /* 先把残留的请求冲干净 */
+
+    /* 本场景是第一次**真的**注入滚轮：先把焦点/光标收进沙盒，再确认收进来了。 */
+    TstSandboxWheelPad();
+    {
+        DWORD fgPid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &fgPid);
+        CHECK(fgPid == GetCurrentProcessId(),
+              "沙盒：注入滚轮前焦点已收进本进程窗口（不会滚到别人）");
+    }
 
     CHECK(SendWheelExtraCount(0) == 0 && SendWheelExtraCount(1) == 0,
           "Q: 倍数 0/1 -> 不补格（等同关闭）");
@@ -1197,6 +1227,8 @@ int main(void) {
     CHECK(fast < base, "R: 最快档的毫秒数必须比初始档小（= 更快，阶梯方向正确）");
     CHECK(!ActAutoScrollNoSmooth(), "R: 平滑注入缺省开启（未命中 NoSmoothScroll 名单）");
 
+    /* 持续滚动会由工作线程**真的**注入滚轮：焦点/光标先收进沙盒。 */
+    TstSandboxWheelPad();
     ActAutoScrollWheel(120);               /* 第一滚：增强档、最慢档、向上 */
     CHECK(ActAutoScrollActive() &&
           ActAutoScrollDir() == 1 && ActAutoScrollGear() == 1,
@@ -1441,6 +1473,8 @@ int main(void) {
        方向照抄系统约定：滚轮**向上 = 向左**（浏览器 / 资源管理器 / 表格都是这个
        方向，Firefox 官方快捷键表就写着 Shift+上滚 = 向左）。 */
     Reset();
+    /* 下面的横向滚动会真的注入滚轮：焦点/光标先收进沙盒。 */
+    TstSandboxWheelPad();
     CHECK(CfgInt(CFG_WHEEL_HSCROLL_MUL) == 1, "T: WheelHScrollMul 缺省为 1（一滚一格）");
 
     Key(CLI_CAPS, TRUE); Pump(2);
@@ -1699,6 +1733,7 @@ int main(void) {
        这里直接查注入出去的横轴刻度符号（计数钩子只数 LLMHF_INJECTED）。 */
     Reset();
     Pump(150); Sink();                            /* 冲掉残留请求 */
+    TstSandboxWheelPad();                         /* 横轴注入也要先收焦点/光标（见 test_sandbox.h） */
     ResetWheelRec();
     ActWheelPostH(120, 1);                        /* 物理上滚 */
     Pump(100); Drain();
@@ -1878,7 +1913,7 @@ int main(void) {
         wc2.hInstance = GetModuleHandleW(NULL);
         wc2.lpszClassName = L"CapsEnhanceWinMove";
         RegisterClassW(&wc2);
-        HWND w = CreateWindowW(L"CapsEnhanceWinMove", L"winmove",
+        HWND w = CreateWindowW(L"CapsEnhanceWinMove", L"CapsEnhance 测试 - winmove",
                                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                                -4000, -4000, 400, 300,
                                NULL, NULL, GetModuleHandleW(NULL), NULL);
@@ -1919,7 +1954,7 @@ int main(void) {
                ★ 这一条必须让光标落在窗口**所在显示器之外**：光标与本窗口同屏时
                C+Q 会直接拦下不做还原（见下一条断言），走不到这条路。 */
             ShowWindow(w, SW_MAXIMIZE);
-            Pump(30);
+            Pump(20);   /* 只等"最大化生效"所需（真最大化会闪一下屏，压到最短） */
             CHECK(IsZoomed(w) != FALSE, "AE: 前置条件 —— 窗口已最大化");
             {
                 /* 找一块**别的**显示器上的落点；找不到（单显示器）就跳过这一条，
@@ -1952,18 +1987,18 @@ int main(void) {
                所以数 `WM_WINDOWPOSCHANGED`（`g_posChanged`）：要求一次都没有。
                （这条在单显示器机器上同样成立 —— 光标与窗口必然同屏。） */
             ShowWindow(w, SW_MAXIMIZE);
-            Pump(40);
+            Pump(20);
             CHECK(IsZoomed(w) != FALSE, "AE: 前置条件 —— 窗口已最大化（同屏用例）");
             {
                 RECT before, after;
                 GetWindowRect(w, &before);
                 POINT onSelf = { before.left + 80, before.top + 60 };
                 SetCursorPos(onSelf.x, onSelf.y);
-                Pump(30);
+                Pump(15);
                 GetCursorPos(&onSelf);          /* 以实际光标为准 */
                 g_posChanged = 0;
                 WinMoveWindowToCursor(w);
-                Pump(120);
+                Pump(60);
                 GetWindowRect(w, &after);
                 CHECK(EqualRect(&before, &after) != FALSE,
                       "AE: 最大化窗口同屏 -> 矩形一点没变");
@@ -1983,7 +2018,7 @@ int main(void) {
                然后要求：谓词认它、WinMoveWindowToCursor 返回 FALSE、且矩形**一点没变**。
                最后一条是关键：只断言返回值的话，"动了但动了等于没动"照样能过。 */
             ShowWindow(w, SW_RESTORE);
-            Pump(30);
+            Pump(20);
             SetWindowPos(w, NULL, mi.rcMonitor.left, mi.rcMonitor.top,
                          (int)(mi.rcMonitor.right - mi.rcMonitor.left),
                          (int)(mi.rcMonitor.bottom - mi.rcMonitor.top),
@@ -2091,13 +2126,17 @@ int main(void) {
         wc3.hInstance = GetModuleHandleW(NULL);
         wc3.lpszClassName = L"CapsEnhanceDragProbe";
         RegisterClassW(&wc3);
-        HWND w = CreateWindowExW(WS_EX_TOPMOST, L"CapsEnhanceDragProbe", L"drag",
+        /* 槽位 1（横幅下面一格）：位置不参与任何断言，只求小、贴左上角 */
+        RECT drc;
+        TstCornerRect(320, 220, 1, &drc);
+        HWND w = CreateWindowExW(WS_EX_TOPMOST, L"CapsEnhanceDragProbe",
+                                 L"CapsEnhance 测试 - drag",
                                  WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                                 400, 300, 320, 220,
+                                 drc.left, drc.top, 320, 220,
                                  NULL, NULL, GetModuleHandleW(NULL), NULL);
         CHECK(w != NULL, "AF: 测试窗口创建成功");
         if (w) {
-            SetWindowPos(w, NULL, 400, 300, 320, 220, SWP_NOZORDER | SWP_NOACTIVATE);
+            SetWindowPos(w, NULL, drc.left, drc.top, 320, 220, SWP_NOZORDER | SWP_NOACTIVATE);
             Pump(30);
             RECT r0;
             GetWindowRect(w, &r0);
@@ -2168,7 +2207,7 @@ int main(void) {
             RECT normRc;
             GetWindowRect(w, &normRc);          /* 最大化之前的普通位置：⑦-3 的落点判据 */
             ShowWindow(w, SW_MAXIMIZE);
-            Pump(60);
+            Pump(20);   /* 真最大化才有意义（会闪一下屏，压到最短） */
             CHECK(IsZoomed(w) != FALSE, "AF: 前置条件 —— 窗口已最大化");
             {
                 RECT maxRc;
@@ -2181,7 +2220,7 @@ int main(void) {
                       "AF: 最大化窗口上按下 -> 仍接管（吞掉点击）");
                 CHECK(MousePt(WM_LBUTTONUP, inMax) == 1,
                       "AF: 抬起也被吞（与按下配对）");
-                Pump(80);
+                Pump(40);
                 CHECK(IsZoomed(w) != FALSE,
                       "AF: Caps+左键**点一下**不会把最大化窗口缩小");
                 Key(CLI_CAPS, FALSE); Pump(2);
@@ -2193,11 +2232,11 @@ int main(void) {
                    写 `POINT small` 会被当成“类型 + 类型”解析失败。 */
                 POINT smallPt = { inMax.x + 8, inMax.y + 4 };
                 MousePt(WM_MOUSEMOVE, smallPt);
-                Pump(120);
+                Pump(60);
                 CHECK(IsZoomed(w) != FALSE,
                       "AF: 阈值内的小位移不还原（不缩窗口）");
                 MousePt(WM_LBUTTONUP, smallPt);
-                Pump(60);
+                Pump(40);
                 Key(CLI_CAPS, FALSE); Pump(2);
 
                 /* ⑦-3 拖过阈值（+60px）-> 还原并跟随光标 */
@@ -2238,12 +2277,12 @@ int main(void) {
                 HMONITOR fhm = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
                 if (fhm && GetMonitorInfoW(fhm, &fmi)) {
                     ShowWindow(w, SW_RESTORE);
-                    Pump(30);
+                    Pump(20);
                     SetWindowPos(w, NULL, fmi.rcMonitor.left, fmi.rcMonitor.top,
                                  (int)(fmi.rcMonitor.right - fmi.rcMonitor.left),
                                  (int)(fmi.rcMonitor.bottom - fmi.rcMonitor.top),
                                  SWP_NOZORDER | SWP_NOACTIVATE);
-                    Pump(40);
+                    Pump(20);
                     CHECK(WinIsFullscreen(w) != FALSE,
                           "AF: 前置条件 —— 窗口已铺满整块显示器");
                     RECT fr0, fr1;
@@ -2300,9 +2339,12 @@ int main(void) {
         wcF.hInstance = GetModuleHandleW(NULL);
         wcF.lpszClassName = L"CapsEnhanceFolderProbe";
         RegisterClassW(&wcF);
-        HWND w = CreateWindowW(L"CapsEnhanceFolderProbe", L"folder",
+        /* 槽位 2：位置/尺寸不进入断言（只验取进程路径），放左上角不打扰用户 */
+        RECT frc;
+        TstCornerRect(200, 120, 2, &frc);
+        HWND w = CreateWindowW(L"CapsEnhanceFolderProbe", L"CapsEnhance 测试 - folder",
                                WS_OVERLAPPEDWINDOW,
-                               0, 0, 200, 120,
+                               frc.left, frc.top, 200, 120,
                                NULL, NULL, GetModuleHandleW(NULL), NULL);
         CHECK(w != NULL, "AH: 测试窗口创建成功");
         if (w) {
@@ -2819,6 +2861,9 @@ int main(void) {
         if (GetFileAttributesW(probeExe) == INVALID_FILE_ATTRIBUTES) {
             printf("  [SKIP] AK: 目标侧探针不在（先跑 test\\build_wheelprobe.bat）\n");
         } else {
+            /* 探针自己会置前并把光标收进它的窗口；这里先把焦点/光标从开发者那边
+               收进沙盒，拉起探针后再由它接管 —— 双保险，注入前不会停在外人窗口上。 */
+            TstSandboxWheelPad();
             DeleteFileW(outFile);
 
             WCHAR cmd[MAX_PATH * 2];
@@ -2829,6 +2874,7 @@ int main(void) {
             memset(&pi, 0, sizeof(pi));
             BOOL started = CreateProcessW(NULL, cmd, NULL, NULL, FALSE,
                                           CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+            if (started) g_probeProc = pi.hProcess;
 
             /* 等它建窗：边等边泵（Sleep 期间本进程不在等消息状态，钩子会被跳过） */
             HWND probeWnd = NULL;
@@ -2864,8 +2910,22 @@ int main(void) {
                 /* 收尾：抬起 Caps、让探针关窗写文件 */
                 Key(CLI_CAPS, FALSE); Pump(50); Drain();
                 PostMessageW(probeWnd, WM_CLOSE, 0, 0);
+                DWORD probeCode = 0;
                 WaitForSingleObject(pi.hProcess, 5000);
+                GetExitCodeProcess(pi.hProcess, &probeCode);
+                if (probeCode == TST_ABORT_EXIT) {
+                    /* 探针那边按了 Esc（退出码 3）：用户中止，不是断言失败 */
+                    g_probeProc = NULL;
+                    CloseHandle(pi.hProcess);
+                    CloseHandle(pi.hThread);
+                    DeleteFileW(outFile);
+                    TstSandboxClose();
+                    printf("[ABORT] 已中止\n");
+                    fflush(stdout);
+                    exit(TST_ABORT_EXIT);
+                }
                 TerminateProcess(pi.hProcess, 0);   /* 兜底：绝不留后台进程 */
+                g_probeProc = NULL;
                 SetCursorPos(oldPt.x, oldPt.y);
 
                 int msgCount = -1, msgSum = 0, hkInj = -1, hkPhys = -1, hookOn = -1;
@@ -3105,5 +3165,6 @@ int main(void) {
     }
 
     TfSummary(fails);
+    TstSandboxClose();   /* 正常结束也走同一套收尾：还原光标与原来的前台窗口 */
     return fails;
 }
