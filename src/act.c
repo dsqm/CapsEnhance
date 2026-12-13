@@ -94,6 +94,12 @@ static void RunJob(const ActJob* j) {
                毫秒，还可能要重试几次 + 抢剪贴板 —— 全部是文件头列的那类阻塞，
                所以只能在这一层做。内部自带总预算（见 textgrab.c）。 */
             TextGrabRun(j->pt);
+        } else if (ActHasFlag(act, ACTF_WINSIZE)) {
+            /* 窗口大小（Caps+D / Caps+Alt+D）：DWM 测量与 SetWindowPos 都要
+               和对方窗口过程打交道 —— SetWindowPos 会等它处理完位置变化，对方
+               卡住就能把调用者拖住。与 MOVEWIN 同源的理由：必须留在执行线程，
+               不能占主线程（钩子宿主）。enh=TRUE 保存，FALSE 还原。 */
+            WinSizeRun(j->pt, j->enh);
         } else {
             /* 诊断：按键动作"发了"与"目标程序认了"是两件事 —— 用户看到
                "按了没反应"时，只有回读光标才能区分。只在记录模式下读，

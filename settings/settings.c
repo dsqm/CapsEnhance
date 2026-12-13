@@ -44,30 +44,41 @@
    滚轮若停在**某个列表框上**，滚的是那个列表框而不是整个表单
    （见 WndProc 的 WM_MOUSEWHEEL / ScrollListBy）。
 
-   页签：表单分四页 —— 「常规」（数值 / 开关这些配置项）、「超级复制」
-   （超级复制预览浮层的**全部**参数：停留时长 / 位置 / 宽度 / 透明度 / 圆角 /
-   字体 / 字号 / 显示量）、「窗口信息」（C+F5 弹窗的字体 / 字号，以及「常用」视图的
-   有序字段编排）、「名单」（五份按程序 / 窗口生效的名单：按词跳转 / 自动屏蔽 /
-   整格滚动 / 拖动的两份黑名单）。后两页都是"独立一件事"才拆出来的：浮层参数
-   有十几行、窗口信息那组带一个可增删排序的字段列表，混在常规页里会把
-   "按词跳转 / 滚动"那几段挤到很下面。
+   页签：表单分五页 —— 「常规」（数值 / 开关这些配置项，末尾是「提示浮层」段：
+   超级复制与窗口大小**共用**的停留时长 / 位置 / 宽度 / 透明度 / 圆角 / 字体 /
+   字号）、「超级复制」（只剩预览截断与两项复制语义：最多行数 / 字数、标题行是否
+   显示计数、复制时是否去尾部空白）、「窗口信息」（C+F5 弹窗的字体 / 字号，以及
+   「常用」视图的有序字段编排）、「窗口大小」（`WindowSizes.ini` 的查看 / 编辑 /
+   删除：搜索、按保存时间倒序列出、四个百分比输入框、从当前窗口重新抓取）、
+   「名单」（五份按程序 / 窗口生效的名单：按词跳转 / 自动屏蔽 / 整格滚动 /
+   拖动的两份黑名单）。后三页都是"独立一件事"才拆出来的：窗口信息那组带一个
+   可增删排序的字段列表，窗口大小是另一张表（不是 `CapsEnhance.ini` 的配置项），
+   混在常规页里会把"按词跳转 / 滚动"那几段挤到很下面。
    分页是结构性的：配置项按 group 归页（见 FieldPage），名单全在名单页，
-   页签只决定"显示哪些控件" —— 控件都在承载窗里，Load / Save 与
+   窗口大小页的控件不进 `kFields`（读写走 `WinSizeStore*`），显隐与落位都在
+   Layout 里手写；页签只决定"显示哪些控件" —— 控件都在承载窗里，Load / Save 与
    WM_COMMAND 照旧按 id 找、不分页（见 kTabNames / g_curTab / Layout）。
    页签**外观自绘**（PaintTab：comctl 默认的浮凸小块太旧，改成"文本 +
    强调色下划线"的现代样式，行为不动）；常规页的配置项按 group 列**分段**
    渲染段头（同族 + 真 Bold，见 kFields 的 group 列 / InitGroups）。「窗口信息」页末尾是
    那块「常用字段」编排：弹窗「常用」视图显示哪些字段、按什么顺序，就在这里
-   增删排序（见"窗口信息「常用」视图的字段编排"一节）。
+   增删排序（见"窗口信息「常用」视图的字段编排"一节）。「窗口大小」页是
+   一张独立的表：`WinSizeStore*` 读写 exe 同目录的 `WindowSizes.ini`，
+   编辑结果点底部「保存」时用 `WinSizeStoreReplaceAll` **一次**写盘（见
+   "「窗口大小」页"一节）。
    ============================================================ */
 #define WIN32_LEAN_AND_MEAN
 #include "cap.h"
 #include "settings_int.h"
 #include "info_shared.h"   /* 字号默认值 / 值域：与 config.c、弹窗同一份 */
 #include "info_fields.h"   /* 窗口信息弹窗的字段注册表：与弹窗同一份词汇表 */
+#include "winsize_pick.h"  /* 抓取目标窗口 / 视觉矩形 / 工作区：与主程序同一份 */
+#include "winsize_store.h" /* WindowSizes.ini 的读写与比例换算：与主程序同一份 */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <wchar.h>
 #include <shellapi.h>      /* ShellExecuteW（CreateProcess 失败时的兜底） */
 #include <commctrl.h>      /* 页签控件（WC_TABCONTROL / TCM_* / TCN_SELCHANGE） */
@@ -93,15 +104,21 @@
 /* 控件 ID 全在 settings_int.h（两个编译单元共用，见那里的说明）。 */
 
 /* ---- 页签 ----
-   四页：常规 = 通用/按键类配置项（kFields 里除"超级复制""窗口信息"之外的段），
-   超级复制 = 预览浮层那一批参数，窗口信息 = C+F5 弹窗的字体/字号 +「常用」
-   字段编排，名单 = 全部名单（kLists）。
-   分页是**结构性的**（按程序 / 窗口生效的东西全在名单页，浮层参数单独一页，
-   窗口信息那组又带一个"有序字段列表"这种非标量控件，见文件头"页签"段），
-   所以表里不需要显式的页签列 —— 归页由 FieldPage 按 group 现算。
+   五页：常规 = 通用/按键类配置项 + 「提示浮层」段（kFields 里除"超级复制"
+   "窗口信息"之外的段），超级复制 = 只剩预览截断与两项复制语义，窗口信息 =
+   C+F5 弹窗的字体/字号 +「常用」字段编排，窗口大小 = WindowSizes.ini 的
+   查看 / 编辑 / 删除，名单 = 全部名单（kLists）。
+   分页是**结构性的**（按程序 / 窗口生效的东西全在名单页，窗口大小是另一张
+   表、控件也不进 kFields，见文件头"页签"段），所以配置项不需要显式的页签列
+   —— 归页由 FieldPage 按 group 现算；窗口大小页的显隐在 Layout 里手写。
    页签只决定显隐：控件本体不分家，Load / Save / WM_COMMAND 照旧按 id 找。 */
-enum { TAB_GENERAL = 0, TAB_COPY = 1, TAB_INFO = 2, TAB_LISTS = 3, TAB_N = 4 };
-static const WCHAR* const kTabNames[TAB_N] = { L"常规", L"超级复制", L"窗口信息", L"名单" };
+enum {
+    TAB_GENERAL = 0, TAB_COPY = 1, TAB_INFO = 2,
+    TAB_WINSIZE = 3, TAB_LISTS = 4, TAB_N = 5
+};
+static const WCHAR* const kTabNames[TAB_N] = {
+    L"常规", L"超级复制", L"窗口信息", L"窗口大小", L"名单"
+};
 
 /* 配置项归哪一页：按 group 现算（实现在 kFields 之后，因为要遍历它）。
    按 group 算而不是给 Field 加一列 —— 同一段的行必须连排，所以"段 -> 页"
@@ -134,6 +151,21 @@ static Field kFields[] = {
     { IDC_IME_CAPS,   CFG_IME_CAPS_MODE,       L"单击 Caps 时切输入法（0=不处理 1=中文 2=英文）",  NULL,    0, 0, 0, 0, 0,      L"输入法" },
     { IDC_IME_LSHF,   CFG_IME_LSHIFT_MODE,     L"单击左 Shift 时切输入法（同上；英文键盘下都不处理）", NULL, 0, 0, 0, 0, 0,   L"输入法" },
     { IDC_IME_RSHF,   CFG_IME_RSHIFT_MODE,     L"单击右 Shift 时切输入法（同上；英文键盘下都不处理）", NULL, 0, 0, 0, 0, 0,   L"输入法" },
+    /* 提示浮层：超级复制（Caps+C）与窗口大小（Caps+Alt+D / Caps+D）**共用**
+       同一个 ToastShow，所以这批几何 / 字体 / 停留参数不再属于超级复制，
+       放在常规页单独一段。顺序即界面顺序：先"什么时候消失"，再"摆在哪、
+       长什么样"。两处文案要点：① 停留时长分成功/失败两个（失败那句原因要
+       读完才决定下一步，默认更长）；② 行数/字数只影响超级复制的预览截断，
+       留在「超级复制」页（见下面那一段）。 */
+    { IDC_COPY_STAY,      CFG_COPY_STAY_MS,       L"提示停留（成功）",                                 L"毫秒",   0, 0, 0, 0, 0,      L"提示浮层" },
+    { IDC_COPY_FAILSTAY,  CFG_COPY_FAIL_STAY_MS,  L"提示停留（失败，原因要读完，通常更长）",             L"毫秒",   0, 0, 0, 0, 0,      L"提示浮层" },
+    { IDC_COPY_POS,       CFG_COPY_POS_PERCENT,   L"提示纵向位置（工作区高度百分比，水平恒为居中）",     L"%",      0, 0, 0, 0, 0,      L"提示浮层" },
+    { IDC_COPY_WMAX,      CFG_COPY_WIDTH_MAX,     L"提示宽度上限（96 DPI 逻辑像素，窄内容自动收窄）",    L"px",     0, 0, 0, 0, 0,      L"提示浮层" },
+    { IDC_COPY_ALPHA,     CFG_COPY_ALPHA,         L"提示不透明度（60..255，242 ≈ 95%）",                NULL,      0, 0, 0, 0, 0,      L"提示浮层" },
+    { IDC_COPY_RADIUS,    CFG_COPY_RADIUS,        L"提示圆角半径（0 = 直角）",                          L"px",     0, 0, 0, 0, 0,      L"提示浮层" },
+    { IDC_COPY_FONT,      CFG_COPY_FONT,          L"提示字体（留空 = Microsoft YaHei UI）",             NULL,      0, 1, 0, 0, 0,      L"提示浮层" },
+    { IDC_COPY_FSIZE,     CFG_COPY_FONT_SIZE,     L"提示字号（正文；标题行自动取 90%）",                 L"磅",     0, 0, 0, 0, 0,      L"提示浮层" },
+    { IDC_COPY_FONTBTN,   -1,                     L"选择提示字体…",                                    NULL,      0, 0, 1, 0, 0,      L"提示浮层" },
     /* 窗口信息弹窗（C+F5）：字体名是文本项，所以"标签独占一行、输入框占满下一行"
        （见 Layout 的 isText 分支）—— 字体名要看得全，也要能手打。
        紧跟着的「选择字体…」把系统对话框的结果**填进这个框**，不直接写配置：
@@ -141,20 +173,10 @@ static Field kFields[] = {
     { IDC_INFO_FONT,   CFG_INFO_FONT,          L"字体（留空 = 依次回落 Cascadia Mono / Consolas / 微软雅黑）", NULL, 0, 1, 0, 0, 0, L"窗口信息" },
     { IDC_INFO_FSIZE,  CFG_INFO_FONT_SIZE,     L"字号",                                            L"磅",     0, 0, 0, 0, 0,      L"窗口信息" },
     { IDC_INFO_FONTBTN, -1,                    L"选择字体…",                                       NULL,     0, 0, 1, 0, 0,      L"窗口信息" },
-    /* 超级复制（Caps+C）的预览浮层。顺序即界面顺序：先"什么时候消失"，
-       再"摆在哪、长什么样"，最后"显示多少"。
-       两处文案要点：① 停留时长分成功/失败两个（失败那句原因要读完才决定
-       下一步，默认更长）；② 行数/字数**只影响浮层显示**，剪贴板永远是全文 ——
-       不写清楚的话，用户会以为复制被截断了。 */
-    { IDC_COPY_STAY,      CFG_COPY_STAY_MS,       L"复制成功提示停留（0 无效，最小 500）",             L"毫秒",   0, 0, 0, 0, 0,      L"超级复制" },
-    { IDC_COPY_FAILSTAY,  CFG_COPY_FAIL_STAY_MS,  L"复制失败提示停留（原因要读完再决定怎么办，通常更长）", L"毫秒", 0, 0, 0, 0, 0,      L"超级复制" },
-    { IDC_COPY_POS,       CFG_COPY_POS_PERCENT,   L"浮层纵向位置（工作区高度百分比，水平恒为居中）",    L"%",      0, 0, 0, 0, 0,      L"超级复制" },
-    { IDC_COPY_WMAX,      CFG_COPY_WIDTH_MAX,     L"浮层宽度上限（96 DPI 逻辑像素，窄内容会自动收窄）", L"px",     0, 0, 0, 0, 0,      L"超级复制" },
-    { IDC_COPY_ALPHA,     CFG_COPY_ALPHA,         L"浮层不透明度（60..255，242 ≈ 95%）",                NULL,      0, 0, 0, 0, 0,      L"超级复制" },
-    { IDC_COPY_RADIUS,    CFG_COPY_RADIUS,        L"浮层圆角半径（0 = 直角）",                         L"px",     0, 0, 0, 0, 0,      L"超级复制" },
-    { IDC_COPY_FONT,      CFG_COPY_FONT,          L"字体（留空 = Microsoft YaHei UI）",                NULL,      0, 1, 0, 0, 0, L"超级复制" },
-    { IDC_COPY_FSIZE,     CFG_COPY_FONT_SIZE,     L"字号（正文；标题行自动取 90%）",                    L"磅",     0, 0, 0, 0, 0,      L"超级复制" },
-    { IDC_COPY_FONTBTN,   -1,                     L"选择字体…",                                       NULL,      0, 0, 1, 0, 0,      L"超级复制" },
+    /* 超级复制（Caps+C）**只留**预览截断与两项复制语义 —— 浮层的几何 / 字体 /
+       停留参数是公共提示的，已挪到常规页的「提示浮层」段。
+       行数/字数只影响浮层显示，剪贴板永远是全文：不写清楚的话，用户会以为
+       复制被截断了。 */
     { IDC_COPY_MAXLINES,  CFG_COPY_MAX_LINES,     L"预览最多显示行数（超出用 … 截断，剪贴板仍是全文）",  L"行",     0, 0, 0, 0, 0,      L"超级复制" },
     { IDC_COPY_MAXCHARS,  CFG_COPY_MAX_CHARS,     L"预览最多显示字数（同上）",                         L"字",     0, 0, 0, 0, 0,      L"超级复制" },
     { IDC_COPY_SHOWCOUNT, CFG_COPY_SHOW_COUNT,    L"标题行右侧显示「字数 · 行数」（单行文本只显示字数）",  NULL,      1, 0, 0, 0, 0,      L"超级复制" },
@@ -533,6 +555,629 @@ static void CmnReset(void) {
     SetStatus(L"已恢复默认的 11 项（点「保存」才写入配置）");
 }
 
+/* ---------------- 「窗口大小」页 ----------------
+
+   这一页读写的是 **WindowSizes.ini**（不是 CapsEnhance.ini），规则全部来自
+   winsize_store.c：比例千分比、行解析/格式化、原子写。界面只负责"看"和
+   "改数字"，不复制任何换算。
+
+   编辑模型：装载时把整张表拷进内存（g_ws），增删改都只动这份内存；点底部
+   「保存」时用 WinSizeStoreReplaceAll **一次**写盘。这样"清空 + 逐条 Put"
+   不会产生 N 次写盘，也不会在失败时留下半张表。
+   g_wsBase 是装载 / 保存成功后的基线：脏判定与"能不能重新从磁盘装载"
+   （有未保存改动时不能拿旧表覆盖用户正在编辑的东西）都靠它。
+
+   校验（0..90、左+右<100、上+下<100）在**失焦时应用**、在**保存时逐条复核**：
+   非法值不写盘、切回本页、输入框恢复成条目原来的值。失焦时发现非法还会
+   置 g_wsBadEdit —— 否则用户填了 60/60 直接点「保存」，失焦先恢复成旧值，
+   保存就会"悄悄成功"，与"报错且文件不动"的预期相反。 */
+#define WS_EDGE_N 4
+static const WCHAR* const kWsEdgeLabels[WS_EDGE_N] = { L"左 %", L"上 %", L"右 %", L"下 %" };
+
+static WinSizeEntry* g_ws       = NULL;  /* 内存里的表（保存时整体替换落盘） */
+static int           g_wsN      = 0;
+static int           g_wsCap    = 0;
+static WinSizeEntry* g_wsBase   = NULL;  /* 基线（页签打开 / 保存成功后拍） */
+static int           g_wsBaseN  = 0;
+static int           g_wsSel    = -1;    /* 选中项在 g_ws 里的下标；-1 = 没选中 */
+static BOOL          g_wsLoaded = FALSE; /* 装载过才允许写盘（没打开过这一页就绝不碰文件） */
+static BOOL          g_wsFilling = FALSE;/* 往四个输入框写值时屏蔽 EN_CHANGE */
+static BOOL          g_wsBadEdit = FALSE;/* 失焦时发现非法值：下一次「保存」先报错 */
+static int           g_wsHeadY   = 0;    /* 列头那一行的 y（承载窗内部坐标，Layout 写） */
+
+static void Layout(int w, int h);        /* 见下面"界面"一节 */
+static void WsPickBegin(void);           /* 复用「选取窗口」那套，定义在 PickFinish 之后 */
+
+static HWND WsEdit(int i) { return Ctl(IDC_WS_L + i); }
+
+static BOOL WsReserve(int need) {
+    if (need <= g_wsCap) return TRUE;
+    int cap = g_wsCap ? g_wsCap : 16;
+    while (cap < need) cap *= 2;
+    WinSizeEntry* p = (WinSizeEntry*)realloc(g_ws, (size_t)cap * sizeof(WinSizeEntry));
+    if (!p) return FALSE;
+    g_ws = p;
+    g_wsCap = cap;
+    return TRUE;
+}
+
+/* 拍基线（装载后 / 保存成功后）。内存不足时基线为空 —— 后果只是脏判定更保守。 */
+static void WsBaseline(void) {
+    free(g_wsBase);
+    g_wsBase = NULL;
+    g_wsBaseN = 0;
+    if (g_wsN <= 0) return;
+    g_wsBase = (WinSizeEntry*)malloc((size_t)g_wsN * sizeof(WinSizeEntry));
+    if (!g_wsBase) return;
+    memcpy(g_wsBase, g_ws, (size_t)g_wsN * sizeof(WinSizeEntry));
+    g_wsBaseN = g_wsN;
+}
+
+static BOOL WsSameAsBase(void) {
+    if (g_wsN != g_wsBaseN) return FALSE;
+    for (int i = 0; i < g_wsN; i++) {
+        const WinSizeEntry* a = &g_ws[i];
+        const WinSizeEntry* b = &g_wsBase[i];
+        if (_wcsicmp(a->name, b->name) != 0) return FALSE;
+        if (a->savedAt != b->savedAt) return FALSE;
+        for (int k = 0; k < 4; k++)
+            if (a->ratio[k] != b->ratio[k]) return FALSE;
+    }
+    return TRUE;
+}
+
+/* ---------- 数值：一位小数 <-> 千分比 ---------- */
+
+/* "8.3" -> 83。只认 0..90.0、最多一位小数；空 / 多个小数点 / 其它字符都非法。
+   与 winsize_store.c 的落盘写法同口径（那边是"百分比、一位小数"）。 */
+static BOOL WsParsePct(const WCHAR* s, int* out) {
+    const WCHAR* p = s;
+    while (*p == L' ' || *p == L'\t') p++;
+    if (*p < L'0' || *p > L'9') return FALSE;
+    int whole = 0;
+    while (*p >= L'0' && *p <= L'9') {
+        whole = whole * 10 + (*p - L'0');
+        if (whole > 900) return FALSE;
+        p++;
+    }
+    int tenth = 0;
+    if (*p == L'.') {
+        p++;
+        if (*p < L'0' || *p > L'9') return FALSE;
+        tenth = *p - L'0';
+        p++;
+    }
+    while (*p == L' ' || *p == L'\t') p++;
+    if (*p != 0) return FALSE;
+    int v = whole * 10 + tenth;
+    if (v > 900) return FALSE;
+    *out = v;
+    return TRUE;
+}
+
+static void WsFormatPct(int v, WCHAR* out, size_t cap) {
+    if (v < 0) v = 0;
+    _snwprintf_s(out, cap, _TRUNCATE, L"%d.%d", v / 10, v % 10);
+}
+
+/* 校验（与主程序的隐含约束一致：四条边距都非负，且对边之和小于 100%，
+   否则算出的宽/高 <= 0）。why 里写明是哪一条不合法。 */
+static BOOL WsValidate(const int ratio[4], WCHAR* why, size_t cap) {
+    for (int i = 0; i < WS_EDGE_N; i++) {
+        if (ratio[i] < 0 || ratio[i] > 900) {
+            _snwprintf_s(why, cap, _TRUNCATE,
+                         L"「%s」必须在 0.0%%..90.0%% 之间", kWsEdgeLabels[i]);
+            return FALSE;
+        }
+    }
+    if (ratio[0] + ratio[2] >= 1000) {
+        _snwprintf_s(why, cap, _TRUNCATE,
+                     L"左 + 右必须小于 100%%（现在是 %d.%d%%）",
+                     (ratio[0] + ratio[2]) / 10, (ratio[0] + ratio[2]) % 10);
+        return FALSE;
+    }
+    if (ratio[1] + ratio[3] >= 1000) {
+        _snwprintf_s(why, cap, _TRUNCATE,
+                     L"上 + 下必须小于 100%%（现在是 %d.%d%%）",
+                     (ratio[1] + ratio[3]) / 10, (ratio[1] + ratio[3]) % 10);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL WsReadFields(int ratio[4], WCHAR* why, size_t cap) {
+    for (int i = 0; i < WS_EDGE_N; i++) {
+        WCHAR buf[32] = L"";
+        HWND e = WsEdit(i);
+        if (e) GetWindowTextW(e, buf, 32);
+        if (!WsParsePct(buf, &ratio[i])) {
+            _snwprintf_s(why, cap, _TRUNCATE,
+                         L"「%s」只能填 0.0%%..90.0%%（一位小数）", kWsEdgeLabels[i]);
+            return FALSE;
+        }
+    }
+    return WsValidate(ratio, why, cap);
+}
+
+/* 换算结果按**主显示器**的工作区算（不跟光标 / 窗口所在屏走）：
+   设置页里没有"目标窗口"这个上下文，主屏是唯一稳定的参照。 */
+static void WsMainWork(RECT* out) {
+    POINT p = { 0, 0 };
+    HMONITOR mon = MonitorFromPoint(p, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) { *out = mi.rcWork; return; }
+    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, out, 0))
+        SetRect(out, 0, 0, 1920, 1080);
+}
+
+static void WsUpdateCalc(void) {
+    int ratio[4];
+    BOOL ok = TRUE;
+    for (int i = 0; i < WS_EDGE_N && ok; i++) {
+        WCHAR buf[32] = L"";
+        HWND e = WsEdit(i);
+        if (e) GetWindowTextW(e, buf, 32);
+        if (!WsParsePct(buf, &ratio[i])) ok = FALSE;
+    }
+    WCHAR out[64];
+    if (!ok) {
+        _snwprintf_s(out, 64, _TRUNCATE, L"= —");
+    } else {
+        RECT work, vis;
+        WsMainWork(&work);
+        WinSizeRectFromRatio(ratio, &work, &vis);
+        _snwprintf_s(out, 64, _TRUNCATE, L"= %d × %d",
+                     (int)(vis.right - vis.left), (int)(vis.bottom - vis.top));
+    }
+    SetWindowTextW(Ctl(IDC_WS_CALC), out);
+}
+
+/* ---------- 列表 ---------- */
+
+static void WsFormatTime(long long unix, WCHAR* out, size_t cap) {
+    out[0] = 0;
+    if (unix <= 0) return;
+    time_t t = (time_t)unix;
+    struct tm lt;
+    memset(&lt, 0, sizeof(lt));
+    if (localtime_s(&lt, &t) != 0) return;
+    _snwprintf_s(out, cap, _TRUNCATE, L"%04d-%02d-%02d %02d:%02d",
+                 lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, lt.tm_hour, lt.tm_min);
+}
+
+/* ---------- 列几何：**唯一事实来源** ----------
+   数据行（WM_DRAWITEM 自绘）与上方 7 个列头 STATIC 都只用这里的 x 坐标：
+   任何"微调对齐"都改这一处，别在别处加减像素。
+   7 列：程序名 / 左% / 上% / 右% / 下% / 大小 / 保存时间。
+   名称列吃剩余宽度（窗口变宽也不会在右边留一片空白），但不小于 S(120)；
+   四个百分比列各 S(64)、大小 S(132)、时间 S(126)，列间 S(10)，都右对齐。
+   总宽不够时只压名称列 —— 其余列宽度不变、也不会互相重叠（超出的部分由
+   列表框自己裁掉）。clientW 是列表框的**客户区**宽度（已排除滚动条）。 */
+static void WsColumns(int clientW, int xs[WS_COL_N], int rights[WS_COL_N]) {
+    const int gap   = S(10);
+    const int pctW  = S(64);
+    const int sizeW = S(132);
+    const int timeW = S(126);
+    int nameW = clientW - (pctW * 4 + sizeW + timeW + gap * (WS_COL_N - 1));
+    if (nameW < S(120)) nameW = S(120);
+    int x = 0;
+    for (int i = 0; i < WS_COL_N; i++) {
+        int cw = (i == 0)  ? nameW
+               : (i <= 4)  ? pctW
+               : (i == 5)  ? sizeW : timeW;
+        xs[i]    = x;
+        rights[i] = x + cw;
+        x = rights[i] + gap;
+    }
+}
+
+/* 列头按当前列表客户区宽度重新摆位（Layout 与每次重建列表后都调一次：
+   列表内容从"不满一屏"变到"出滚动条"时客户区宽度会变，列头必须跟着走）。
+   x 来自 WsColumns，与数据行完全同源。 */
+static void WsPlaceHeader(void) {
+    HWND lb = Ctl(IDC_WS_LIST);
+    if (!lb || !g_form) return;
+    RECT rc;
+    if (!GetClientRect(lb, &rc)) return;
+    int xs[WS_COL_N], rights[WS_COL_N];
+    WsColumns((int)(rc.right - rc.left), xs, rights);
+    POINT pt = { 0, 0 };
+    MapWindowPoints(lb, g_form, &pt, 1);      /* 列表客户区左上角在承载窗里的坐标 */
+    for (int k = 0; k < WS_COL_N; k++)
+        MoveWindow(Ctl(IDC_WS_HEAD0 + k), pt.x + xs[k], g_wsHeadY,
+                   rights[k] - xs[k], S(18), TRUE);
+}
+
+/* 一行自绘（WM_DRAWITEM）。先铺底色再逐列画字（不用 TRANSPARENT 直接盖 ——
+   选中态切换时上一行的字会留下残影）。占位行（项数据 -1）用灰字、永不画
+   成选中态。 */
+static void WsDrawRow(const DRAWITEMSTRUCT* di) {
+    if (di->itemID == (UINT)-1) return;
+    LRESULT d = SendMessageW(di->hwndItem, LB_GETITEMDATA, (WPARAM)di->itemID, 0);
+    int idx = (d == LB_ERR) ? -1 : (int)d;
+    BOOL placeholder = (idx < 0 || idx >= g_wsN);
+    BOOL sel = (!placeholder && (di->itemState & ODS_SELECTED) != 0);
+
+    RECT rc = di->rcItem;
+    HBRUSH bg = CreateSolidBrush(sel ? GetSysColor(COLOR_HIGHLIGHT)
+                                     : GetSysColor(COLOR_WINDOW));
+    FillRect(di->hDC, &rc, bg);
+    DeleteObject(bg);
+
+    HFONT f = (HFONT)SendMessageW(di->hwndItem, WM_GETFONT, 0, 0);
+    HGDIOBJ of = SelectObject(di->hDC, f ? f : GetStockObject(DEFAULT_GUI_FONT));
+    SetBkMode(di->hDC, TRANSPARENT);
+    SetTextColor(di->hDC, sel ? GetSysColor(COLOR_HIGHLIGHTTEXT)
+                              : placeholder ? GetSysColor(COLOR_GRAYTEXT)
+                                            : GetSysColor(COLOR_WINDOWTEXT));
+
+    int xs[WS_COL_N], rights[WS_COL_N];
+    WsColumns((int)(rc.right - rc.left), xs, rights);
+    int left = (int)rc.left;
+    const UINT fmt = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+
+    if (placeholder) {
+        WCHAR txt[96] = L"";
+        SendMessageW(di->hwndItem, LB_GETTEXT, (WPARAM)di->itemID, (LPARAM)txt);
+        RECT tr = { left + xs[0], rc.top, left + rights[WS_COL_N - 1], rc.bottom };
+        DrawTextW(di->hDC, txt, -1, &tr, fmt | DT_LEFT | DT_END_ELLIPSIS);
+    } else {
+        const WinSizeEntry* e = &g_ws[idx];
+        WCHAR buf[32];
+        RECT tr;
+        tr.top = rc.top;
+        tr.bottom = rc.bottom;
+
+        tr.left = left + xs[0];
+        tr.right = left + rights[0];
+        DrawTextW(di->hDC, e->name, -1, &tr, fmt | DT_LEFT | DT_END_ELLIPSIS);
+
+        for (int k = 0; k < WS_EDGE_N; k++) {
+            WsFormatPct(e->ratio[k], buf, 32);
+            tr.left = left + xs[1 + k];
+            tr.right = left + rights[1 + k];
+            DrawTextW(di->hDC, buf, -1, &tr, fmt | DT_RIGHT);
+        }
+
+        RECT work, vis;
+        WsMainWork(&work);
+        WinSizeRectFromRatio(e->ratio, &work, &vis);
+        _snwprintf_s(buf, 32, _TRUNCATE, L"%d × %d",
+                     (int)(vis.right - vis.left), (int)(vis.bottom - vis.top));
+        tr.left = left + xs[5];
+        tr.right = left + rights[5];
+        DrawTextW(di->hDC, buf, -1, &tr, fmt | DT_RIGHT);
+
+        WsFormatTime(e->savedAt, buf, 32);
+        tr.left = left + xs[6];
+        tr.right = left + rights[6];
+        DrawTextW(di->hDC, buf, -1, &tr, fmt | DT_RIGHT);
+    }
+    SelectObject(di->hDC, of);
+}
+
+static BOOL WsNameMatch(const WCHAR* name, const WCHAR* q) {
+    if (!q || !*q) return TRUE;
+    size_t ql = wcslen(q);
+    for (const WCHAR* p = name; *p; p++)
+        if (_wcsnicmp(p, q, ql) == 0) return TRUE;
+    return FALSE;
+}
+
+/* 排序：保存时间倒序（最近保存的在最上面）；同一秒按程序名排，保证稳定。 */
+static int WsCmpIdx(const void* a, const void* b) {
+    const WinSizeEntry* x = &g_ws[*(const int*)a];
+    const WinSizeEntry* y = &g_ws[*(const int*)b];
+    if (x->savedAt != y->savedAt) return (x->savedAt < y->savedAt) ? 1 : -1;
+    return _wcsicmp(x->name, y->name);
+}
+
+/* 重建列表（按搜索框过滤 + 倒序），并尽量把原来的选中项选回来。
+   项数据 = 该行在 g_ws 里的下标 —— 过滤 / 排序只改显示顺序，不改表。 */
+static void WsRefreshList(void) {
+    HWND lb = Ctl(IDC_WS_LIST);
+    if (!lb) return;
+
+    WCHAR q[64] = L"";
+    HWND f = Ctl(IDC_WS_FILTER);
+    if (f) GetWindowTextW(f, q, 64);
+
+    SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+
+    int* order = NULL;
+    int n = 0;
+    if (g_wsN > 0) {
+        order = (int*)malloc((size_t)g_wsN * sizeof(int));
+        if (order) {
+            for (int i = 0; i < g_wsN; i++)
+                if (WsNameMatch(g_ws[i].name, q)) order[n++] = i;
+            qsort(order, (size_t)n, sizeof(int), WsCmpIdx);
+        }
+    }
+
+    int selRow = -1;
+    for (int k = 0; k < n; k++) {
+        /* 项文本只是给键盘 / 读屏看的（自绘按项数据取整行字段）；
+           项数据 = 该行在 g_ws 里的下标，与旧实现一致。 */
+        int at = (int)SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)g_ws[order[k]].name);
+        if (at != LB_ERR) {
+            SendMessageW(lb, LB_SETITEMDATA, (WPARAM)at, (LPARAM)order[k]);
+            if (order[k] == g_wsSel) selRow = at;
+        }
+    }
+    if (n == 0) {
+        /* 空表 / 搜索无匹配：放一条**占位行**（项数据 -1）。自绘用灰字画它、
+           永远不给选中态 —— 比只在状态栏提示更容易看见。 */
+        int at = (int)SendMessageW(lb, LB_ADDSTRING, 0,
+                                  (LPARAM)(g_wsN == 0 ? L"（还没有保存过窗口）"
+                                                      : L"（没有匹配的条目）"));
+        if (at != LB_ERR) SendMessageW(lb, LB_SETITEMDATA, (WPARAM)at, (LPARAM)-1);
+    }
+    free(order);
+
+    if (selRow >= 0) SendMessageW(lb, LB_SETCURSEL, (WPARAM)selRow, 0);
+    else             SendMessageW(lb, LB_SETCURSEL, (WPARAM)-1, 0);
+
+    /* 列表内容变了，竖向滚动条可能出现 / 消失 —— 客户区宽度跟着变，
+       列头必须按新宽度重摆（否则右对齐的那几列会差一个滚动条）。 */
+    WsPlaceHeader();
+
+    if (g_wsN == 0)      SetStatus(L"还没有保存过任何窗口");
+    else if (n == 0)     SetStatus(L"没有匹配「%s」的条目", q);
+    else                 SetStatus(L"共 %d 条（按保存时间倒序）", n);
+}
+
+static void WsSyncButtons(void) {
+    BOOL has = (g_wsN > 0);
+    BOOL sel = (g_wsSel >= 0 && g_wsSel < g_wsN);
+    EnableWindow(Ctl(IDC_WS_PICK),  has);
+    EnableWindow(Ctl(IDC_WS_DEL),   sel);
+    EnableWindow(Ctl(IDC_WS_CLEAR), has);
+    for (int i = 0; i < WS_EDGE_N; i++) EnableWindow(WsEdit(i), sel);
+}
+
+/* 选中项 -> 四个输入框 + 保存时间。写控件期间屏蔽 EN_CHANGE（见 g_wsFilling）。 */
+static void WsFillFields(void) {
+    g_wsFilling = TRUE;
+    BOOL has = (g_wsSel >= 0 && g_wsSel < g_wsN);
+    for (int i = 0; i < WS_EDGE_N; i++) {
+        WCHAR v[12] = L"";
+        if (has) WsFormatPct(g_ws[g_wsSel].ratio[i], v, 12);
+        SetWindowTextW(WsEdit(i), v);
+    }
+    WCHAR when[64];
+    if (has) {
+        WCHAR ts[32];
+        WsFormatTime(g_ws[g_wsSel].savedAt, ts, 32);
+        _snwprintf_s(when, 64, _TRUNCATE, L"保存时间：%s", ts[0] ? ts : L"—");
+    } else {
+        _snwprintf_s(when, 64, _TRUNCATE, L"保存时间：—");
+    }
+    SetWindowTextW(Ctl(IDC_WS_TIME), when);
+    g_wsFilling = FALSE;
+    WsUpdateCalc();
+    WsSyncButtons();
+}
+
+static void WsSelectChanged(void) {
+    HWND lb = Ctl(IDC_WS_LIST);
+    int row = lb ? (int)SendMessageW(lb, LB_GETCURSEL, 0, 0) : LB_ERR;
+    g_wsSel = -1;
+    if (row != LB_ERR) {
+        LRESULT d = SendMessageW(lb, LB_GETITEMDATA, (WPARAM)row, 0);
+        if (d != LB_ERR) g_wsSel = (int)d;
+        if (g_wsSel < 0 || g_wsSel >= g_wsN) g_wsSel = -1;
+    }
+    WsFillFields();
+    WsSyncButtons();
+}
+
+/* 输入框改了：能解析且合法就当场写进模型（这样 UpdateDirty 立刻能看到），
+   还不合法就先不动 —— 失焦时再统一判定并恢复。 */
+static void WsFieldsChanged(void) {
+    if (g_wsFilling) return;
+    WsUpdateCalc();
+    if (g_wsSel < 0 || g_wsSel >= g_wsN) return;
+    int ratio[4];
+    WCHAR why[192];
+    if (!WsReadFields(ratio, why, 192)) return;
+    g_wsBadEdit = FALSE;
+    if (memcmp(ratio, g_ws[g_wsSel].ratio, sizeof(ratio)) != 0) {
+        memcpy(g_ws[g_wsSel].ratio, ratio, sizeof(ratio));
+        UpdateDirty();
+    }
+}
+
+/* 失焦：非法就报错并把四个框恢复成条目原来的值（模型没被改过，所以直接重填）；
+   合法就落进模型并刷新那一行（行文本里的百分比与尺寸要跟着变）。 */
+static void WsFieldsCommit(void) {
+    if (g_wsFilling) return;
+    if (g_wsSel < 0 || g_wsSel >= g_wsN) return;
+    int ratio[4];
+    WCHAR why[192];
+    if (!WsReadFields(ratio, why, 192)) {
+        g_wsBadEdit = TRUE;
+        WCHAR name[WINSIZE_NAME_MAX];
+        wcsncpy_s(name, WINSIZE_NAME_MAX, g_ws[g_wsSel].name, _TRUNCATE);
+        WsFillFields();
+        SetStatus(L"「%s」%s —— 已恢复成原来的值", name, why);
+        return;
+    }
+    g_wsBadEdit = FALSE;
+    if (memcmp(ratio, g_ws[g_wsSel].ratio, sizeof(ratio)) != 0) {
+        memcpy(g_ws[g_wsSel].ratio, ratio, sizeof(ratio));
+        WsRefreshList();
+        UpdateDirty();
+        SetStatus(L"已更新「%s」—— 点「保存」才写入", g_ws[g_wsSel].name);
+    }
+}
+
+/* ---------- 抓取结果落进模型 ---------- */
+
+static void WsApplyCapture(const WCHAR* exe, const int ratio[4]) {
+    long long now = WinSizeNowUnix();
+
+    /* 同名只留一条（与 WinSizeStorePut 的"按名字覆盖"同一语义）：先摘掉其它
+       同名行，免得表里出现两行同程序、Find 只看得到第一行。 */
+    for (int i = g_wsN - 1; i >= 0; i--) {
+        if (i == g_wsSel) continue;
+        if (_wcsicmp(g_ws[i].name, exe) != 0) continue;
+        for (int k = i; k + 1 < g_wsN; k++) g_ws[k] = g_ws[k + 1];
+        g_wsN--;
+        if (g_wsSel > i) g_wsSel--;
+    }
+
+    BOOL overwrite = (g_wsSel >= 0 && g_wsSel < g_wsN);
+    if (!overwrite) {
+        if (!WsReserve(g_wsN + 1)) { SetStatus(L"内存不足，抓取结果没有留下"); return; }
+        g_wsSel = g_wsN++;
+        memset(&g_ws[g_wsSel], 0, sizeof(g_ws[g_wsSel]));
+    }
+    WinSizeEntry* e = &g_ws[g_wsSel];
+    wcsncpy_s(e->name, WINSIZE_NAME_MAX, exe, _TRUNCATE);
+    memcpy(e->ratio, ratio, sizeof(e->ratio));
+    e->savedAt = now;
+
+    g_wsBadEdit = FALSE;
+    WsRefreshList();
+    WsFillFields();
+    WsSyncButtons();
+    UpdateDirty();
+    SetStatus(overwrite ? L"已覆盖「%s」—— 点「保存」才写入"
+                        : L"已新增「%s」—— 点「保存」才写入", exe);
+}
+
+static void WsDelete(void) {
+    if (g_wsSel < 0 || g_wsSel >= g_wsN) {
+        SetStatus(L"先在上面选中要删除的条目");
+        return;
+    }
+    WCHAR name[WINSIZE_NAME_MAX];
+    wcsncpy_s(name, WINSIZE_NAME_MAX, g_ws[g_wsSel].name, _TRUNCATE);
+    for (int i = g_wsSel; i + 1 < g_wsN; i++) g_ws[i] = g_ws[i + 1];
+    g_wsN--;
+    if (g_wsSel >= g_wsN) g_wsSel = g_wsN - 1;
+    g_wsBadEdit = FALSE;
+    WsRefreshList();
+    WsFillFields();
+    WsSyncButtons();
+    UpdateDirty();
+    SetStatus(L"已删除「%s」—— 点「保存」才写入", name);
+}
+
+static void WsClear(void) {
+    if (g_wsN == 0) { SetStatus(L"表已经是空的"); return; }
+    if (MessageBoxW(g_hwnd,
+                    L"清空全部窗口大小记忆？\n\n"
+                    L"点「保存」才真正写入 WindowSizes.ini。",
+                    APP_TITLE, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
+    g_wsN = 0;
+    g_wsSel = -1;
+    g_wsBadEdit = FALSE;
+    WsRefreshList();
+    WsFillFields();
+    WsSyncButtons();
+    UpdateDirty();
+    SetStatus(L"已清空 —— 点「保存」才写入");
+}
+
+/* ---------- 装载 / 保存 ---------- */
+
+/* 装载：先让 store 按 mtime 重读文件（主程序 / 手改都可能动过它），再把整张表
+   拷进内存、拍基线。 */
+static void WsLoad(void) {
+    WinSizeStoreReloadIfChanged();
+    int n = WinSizeStoreCount();
+    g_wsN = 0;
+    g_wsSel = -1;
+    g_wsBadEdit = FALSE;
+    if (n > 0 && WsReserve(n)) {
+        for (int i = 0; i < n; i++) {
+            const WinSizeEntry* e = WinSizeStoreGetAt(i);
+            if (e) g_ws[g_wsN++] = *e;
+        }
+    }
+    g_wsLoaded = TRUE;
+    WsBaseline();
+    WsRefreshList();
+    WsFillFields();
+    WsSyncButtons();
+    UpdateDirty();
+}
+
+/* 页签打开：没有未保存的改动才重新装载（否则会拿磁盘上的旧表盖掉用户正在
+   编辑的东西）；有改动就只重建列表。 */
+static void WsOnEnter(void) {
+    if (!g_wsLoaded || WsSameAsBase()) { WsLoad(); return; }
+    WsRefreshList();
+    WsFillFields();
+    WsSyncButtons();
+    SetStatus(L"「窗口大小」有未保存的改动（点「保存」才写入）");
+}
+
+/* 校验失败 / 需要提示时必须让用户看见 —— 保存可能从别的页签点下去。 */
+static void WsGotoPage(void) {
+    if (g_curTab == TAB_WINSIZE) return;
+    g_curTab = TAB_WINSIZE;
+    if (g_tab) SendMessageW(g_tab, TCM_SETCURSEL, (WPARAM)TAB_WINSIZE, 0);
+    g_off = g_target = 0;
+    RECT rc;
+    GetClientRect(g_hwnd, &rc);
+    Layout(rc.right, rc.bottom);
+    if (g_tab) { InvalidateRect(g_tab, NULL, FALSE); UpdateWindow(g_tab); }
+}
+
+/* 底部「保存」的窗口大小部分：校验 + 一次写盘。失败返回 FALSE（调用方不写 ini、
+   不重启），状态栏已说明是哪一条。 */
+static BOOL WsCommit(void) {
+    if (!g_wsLoaded) return TRUE;      /* 没打开过这一页：不碰 WindowSizes.ini */
+    if (g_wsBadEdit) {
+        g_wsBadEdit = FALSE;
+        WsGotoPage();
+        SetStatus(L"「窗口大小」里有不合法的输入，本次未保存");
+        return FALSE;
+    }
+    /* 输入框里可能还有没失焦的改动：先收进模型（非法则当场报错并恢复）。 */
+    if (g_wsSel >= 0 && g_wsSel < g_wsN) {
+        int ratio[4];
+        WCHAR why[192];
+        if (!WsReadFields(ratio, why, 192)) {
+            WCHAR name[WINSIZE_NAME_MAX];
+            wcsncpy_s(name, WINSIZE_NAME_MAX, g_ws[g_wsSel].name, _TRUNCATE);
+            WsFillFields();
+            WsGotoPage();
+            SetStatus(L"「%s」%s，本次未保存", name, why);
+            return FALSE;
+        }
+        memcpy(g_ws[g_wsSel].ratio, ratio, sizeof(ratio));
+    }
+    /* 逐条复核：文件里本来就可能有不满足"对边之和 < 100%"的旧数据。 */
+    for (int i = 0; i < g_wsN; i++) {
+        WCHAR why[192];
+        if (!WsValidate(g_ws[i].ratio, why, 192)) {
+            WCHAR name[WINSIZE_NAME_MAX];
+            wcsncpy_s(name, WINSIZE_NAME_MAX, g_ws[i].name, _TRUNCATE);
+            if (i == g_wsSel) WsFillFields();
+            WsGotoPage();
+            SetStatus(L"「%s」%s，本次未保存", name, why);
+            return FALSE;
+        }
+    }
+    if (!WinSizeStoreReplaceAll(g_ws, g_wsN)) {
+        const WCHAR* why = (WinSizeStoreLastError() == WINSIZE_ERR_FULL)
+                               ? L"记忆表已满（1MB 上限）"
+                               : L"写入 WindowSizes.ini 失败";
+        WsGotoPage();
+        SetStatus(L"窗口大小保存失败：%s", why);
+        return FALSE;
+    }
+    WsBaseline();
+    WsRefreshList();
+    return TRUE;
+}
+
 /* ---------------- "有没有未保存的改动"：与**基线**比，不是"动过就脏" ----------------
 
    判据为什么必须是比对而不是记账：EDIT 控件收到 WM_SETTEXT **无条件**发
@@ -599,6 +1244,9 @@ void UpdateDirty(void) {
         CommonSnapshot(cur, CMN_TEXT_MAX);
         if (wcscmp(cur, g_baseCommon) != 0) d = TRUE;
     }
+    /* 「窗口大小」页是另一张表（WindowSizes.ini），不在上面两组快照里：
+       它的"未保存改动"按内存表与基线整体比对（装载 / 保存成功后各拍一次）。 */
+    if (!d && g_wsLoaded && !WsSameAsBase()) d = TRUE;
     if (d != g_dirty) { g_dirty = d; UpdateTitle(); }
 }
 
@@ -746,6 +1394,7 @@ static void LoadConfig(void) {
     }
     CmnFill();           /* 「常用」字段的顺序（空 = 默认那 11 项，判据与弹窗同源） */
     CmnSyncButtons();
+    WsLoad();            /* 「窗口大小」页：按 mtime 重读 WindowSizes.ini 并拍基线 */
     g_loading = FALSE;
     /* 装载完之后拍基线：此刻"界面 == ini"，之后任何偏离才算"未保存的改动" */
     TakeSnapshot();
@@ -774,6 +1423,10 @@ static BOOL SaveConfig(void) {
             return FALSE;
         }
     }
+
+    /* 「窗口大小」页：先校验并一次写盘。失败就整笔保存都不做（状态栏已说明
+       是哪一条、哪个值不合法），也不重启本体。 */
+    if (!WsCommit()) return FALSE;
 
     for (int i = 0; i < FIELD_N; i++) {
         const Field* f = &kFields[i];
@@ -1188,6 +1841,7 @@ static void Layout(int w, int h) {
        同一个道理：状态与布局不脱节。 */
     BOOL infoPage    = (g_curTab == TAB_INFO);
     BOOL listPage    = (g_curTab == TAB_LISTS);
+    BOOL wsPage      = (g_curTab == TAB_WINSIZE);
     for (int i = 0; i < FIELD_N; i++) {
         BOOL on = (FieldPage(i) == g_curTab);
         int id = kFields[i].id;
@@ -1211,6 +1865,22 @@ static void Layout(int w, int h) {
         for (int k = 0; k <= 5; k++)      /* 组内控件占 0..5 六个 id */
             ShowCtrl(Ctl(base + k), listPage);
     }
+    /* 「窗口大小」页：控件不进 kFields / kLists，显隐也在这里手写一段 */
+    ShowCtrl(Ctl(IDC_WS_SEARCH_LAB), wsPage);
+    ShowCtrl(Ctl(IDC_WS_FILTER),     wsPage);
+    for (int k = 0; k < WS_COL_N; k++)
+        ShowCtrl(Ctl(IDC_WS_HEAD0 + k), wsPage);
+    ShowCtrl(Ctl(IDC_WS_LIST),       wsPage);
+    for (int k = 0; k < WS_EDGE_N; k++) {
+        ShowCtrl(Ctl(IDC_WS_L_LAB + k), wsPage);
+        ShowCtrl(WsEdit(k), wsPage);
+    }
+    ShowCtrl(Ctl(IDC_WS_CALC),  wsPage);
+    ShowCtrl(Ctl(IDC_WS_TIME),  wsPage);
+    ShowCtrl(Ctl(IDC_WS_PICK),  wsPage);
+    ShowCtrl(Ctl(IDC_WS_DEL),   wsPage);
+    ShowCtrl(Ctl(IDC_WS_CLEAR), wsPage);
+    ShowCtrl(Ctl(IDC_WS_PATH),  wsPage);
 
     int y = S(4);                     /* 承载窗内部坐标：0 = 内容顶 */
     for (int i = 0; i < FIELD_N; i++) {
@@ -1274,6 +1944,50 @@ static void Layout(int w, int h) {
             MoveWindow(Ctl(IDC_CMN_ADD + k),
                        bx, y + k * (cmnRow + cmnGap), bw, cmnRow, TRUE);
         y += cmnH + S(6);
+    }
+
+    /* 「窗口大小」页：搜索 / 列说明 / 列表 / 四个百分比 + 换算 / 保存时间 /
+       按钮排 / 文件路径。自左到右、自上而下；不进 kFields，落位手写。 */
+    if (wsPage) {
+        y += S(6);
+        MoveWindow(Ctl(IDC_WS_SEARCH_LAB), x, y + S(4), S(40), S(18), TRUE);
+        MoveWindow(Ctl(IDC_WS_FILTER), x + S(44), y, S(240), S(24), TRUE);
+        y += S(30);
+        /* 列表铺满内容宽度：7 个固定列（百分比 / 大小 / 时间）的最小总宽
+           就有 S(694)，再按旧写法封顶 S(560) 装不下时间列（会被裁掉）。
+           列宽不够时只压名称列，见 WsColumns。 */
+        int wsListW = w - x * 2;
+        g_wsHeadY = y;
+        MoveWindow(Ctl(IDC_WS_LIST), x, y + S(20), wsListW, S(180), TRUE);
+        {
+            HWND lb = Ctl(IDC_WS_LIST);
+            if (lb) SendMessageW(lb, LB_SETITEMHEIGHT, 0, (LPARAM)S(22));
+            WsPlaceHeader();   /* 列头与数据行用同一份 WsColumns 的 x */
+        }
+        y += S(20) + S(180) + S(6);
+        int step = S(96);
+        for (int k = 0; k < WS_EDGE_N; k++) {
+            MoveWindow(Ctl(IDC_WS_L_LAB + k), x + k * step, y + S(4), S(34), S(18), TRUE);
+            MoveWindow(WsEdit(k), x + k * step + S(36), y, S(52), S(22), TRUE);
+        }
+        MoveWindow(Ctl(IDC_WS_CALC), x + WS_EDGE_N * step + S(8), y + S(4),
+                   w - (x + WS_EDGE_N * step + S(8)) - x, S(18), TRUE);
+        y += S(30);
+        MoveWindow(Ctl(IDC_WS_TIME), x, y, w - x * 2, S(18), TRUE);
+        y += S(24);
+        {
+            HWND b1 = Ctl(IDC_WS_PICK), b2 = Ctl(IDC_WS_DEL), b3 = Ctl(IDC_WS_CLEAR);
+            int w1 = BtnTextW(b1, w - x * 2);
+            int w2 = BtnTextW(b2, w - x * 2);
+            int w3 = BtnTextW(b3, w - x * 2);
+            int bx = x;
+            MoveWindow(b1, bx, y, w1, S(26), TRUE); bx += w1 + S(8);
+            MoveWindow(b2, bx, y, w2, S(26), TRUE); bx += w2 + S(8);
+            MoveWindow(b3, bx, y, w3, S(26), TRUE);
+        }
+        y += S(34);
+        MoveWindow(Ctl(IDC_WS_PATH), x, y, w - x * 2, S(18), TRUE);
+        y += S(24);
     }
 
     /* 名单高度固定（约五行，再多名单自己有滚动条），五组顺序往下排 */
@@ -1719,8 +2433,16 @@ static void DelName(int i) {
    该窗口的进程名（OpenProcess + QueryFullProcessImageNameW）加进名单。
    Esc 或右键取消。 */
 
-static int  g_pickList = -1;      /* 正在为哪份名单选窗（-1 = 没在选窗） */
+/* 选窗态的一个特殊目标：不是名单，而是「窗口大小」页的"从当前窗口重新抓取"。
+   与名单共用捕获 / 反色框 / Esc 取消这一整套，只在落定时去别处。
+   ★ 判"在不在选窗"一律用 PickActive()，不要写 `>= 0` —— 这里的值可以是负数。 */
+#define PICK_NONE    (-1)
+#define PICK_WINSIZE (-2)
+
+static int  g_pickList = PICK_NONE;  /* 正在为哪份名单选窗（PICK_NONE = 没在选窗） */
 static HWND g_pickHwnd = NULL;    /* 当前高亮的顶层窗口 */
+
+static BOOL PickActive(void) { return g_pickList != PICK_NONE; }
 
 #ifndef PROCESS_QUERY_LIMITED_INFORMATION
 #define PROCESS_QUERY_LIMITED_INFORMATION 0x1000
@@ -1785,10 +2507,10 @@ static void PickTrack(void) {
 
 /* 退出选窗态：擦掉高亮框、还鼠标、释放捕获。 */
 static void PickEnd(void) {
-    if (g_pickList < 0) return;
+    if (!PickActive()) return;
     PickFrame(g_pickHwnd);
     g_pickHwnd = NULL;
-    g_pickList = -1;
+    g_pickList = PICK_NONE;
     ReleaseCapture();
     SetCursor(LoadCursorW(NULL, (LPCWSTR)(ULONG_PTR)IDC_ARROW));
     SetStatus(L"");
@@ -1805,11 +2527,22 @@ static void PickBegin(int i) {
     PickTrack();
 }
 
+/* 「窗口大小」页的「从当前窗口重新抓取」：复用同一套选窗（捕获鼠标、反色框、
+   Esc / 右键取消），只在落定时不填名单 —— 交给 PickFinish 的 PICK_WINSIZE 分支。 */
+static void WsPickBegin(void) {
+    PickEnd();
+    g_pickList = PICK_WINSIZE;
+    SetCapture(g_hwnd);
+    SetCursor(LoadCursorW(NULL, (LPCWSTR)(ULONG_PTR)IDC_CROSS));
+    SetStatus(L"选窗中：点哪个窗口就按它当前的大小保存（Esc/右键取消）");
+    PickTrack();
+}
+
 /* 单击落定：取光标下窗口的进程名加进名单。必须在**抬起**时收尾 ——
    若在按下时释放捕获，配对的抬起会漏给目标窗口，等于替用户在那里面点了一下。 */
 static void PickFinish(void) {
     int i = g_pickList;
-    if (i < 0) return;
+    if (!PickActive()) return;
     HWND root = PickHit();
     if (root == g_hwnd) {
         /* 点到设置窗口自己：不算数，也**不退出选窗**，提示用户去点别的窗口 */
@@ -1818,6 +2551,32 @@ static void PickFinish(void) {
     }
     PickEnd();
     if (!root) { SetStatus(L"选窗失败：这里没有可取的窗口"); return; }
+
+    /* 「窗口大小」页：取到的是窗口本身（exe 名 + 当前视觉比例），落进内存表。
+       这里再走一遍 WinSizePickTarget —— PickHit 只负责"顶层窗口"，
+       最小化 / 不可见 / 壳窗口要按保存动作的同一套规则挡掉。 */
+    if (i == PICK_WINSIZE) {
+        POINT pt;
+        if (!GetCursorPos(&pt)) { SetStatus(L"选窗失败：拿不到光标位置"); return; }
+        HWND h = NULL;
+        if (!WinSizePickTarget(pt, &h)) {
+            SetStatus(L"选窗失败：这个窗口不能保存大小（不可见 / 最小化 / 桌面或任务栏）");
+            return;
+        }
+        WCHAR exe[WINSIZE_NAME_MAX] = L"";
+        if (!WinSizePickExe(h, exe, WINSIZE_NAME_MAX)) {
+            SetStatus(L"选窗失败：拿不到该窗口的进程名（权限不足？）");
+            return;
+        }
+        int ratio[4];
+        RECT vis, work;
+        if (!WinSizePickCapture(h, ratio, &vis, &work)) {
+            SetStatus(L"选窗失败：量不到该窗口的大小");
+            return;
+        }
+        WsApplyCapture(exe, ratio);
+        return;
+    }
 
     /* 取什么由名单决定：进程名单取进程名，窗口类名单取类名（原样，无前缀）。 */
     WCHAR name[CFG_NAME_MAX] = L"";
@@ -1965,6 +2724,8 @@ static LRESULT CALLBACK FormProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_COMMAND:
     case WM_NOTIFY:
     case WM_MOUSEWHEEL:
+    case WM_DRAWITEM:      /* 「窗口大小」列表是 owner-draw：自绘在 WndProc 里做，
+                              但 WM_DRAWITEM 发给**父窗口**（这里是承载窗） */
         SendMessageW(g_hwnd, m, w, l);
         return 0;
     }
@@ -1991,6 +2752,23 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         if (id == IDC_INFO_FONTBTN) { PickInfoFont(); return 0; }
         if (id == IDC_COPY_FONTBTN) { PickCopyFont(); return 0; }
+        /* 「窗口大小」页（控件不进 kFields，读写走 WinSizeStore*） */
+        if (id == IDC_WS_PICK)  { WsPickBegin(); return 0; }
+        if (id == IDC_WS_DEL)   { WsDelete(); return 0; }
+        if (id == IDC_WS_CLEAR) { WsClear(); return 0; }
+        if (id == IDC_WS_LIST) {
+            if (HIWORD(w) == LBN_SELCHANGE) WsSelectChanged();
+            return 0;
+        }
+        if (id == IDC_WS_FILTER) {
+            if (HIWORD(w) == EN_CHANGE) { WsRefreshList(); WsSyncButtons(); }
+            return 0;
+        }
+        if (id >= IDC_WS_L && id <= IDC_WS_B) {
+            if (HIWORD(w) == EN_CHANGE)         WsFieldsChanged();
+            else if (HIWORD(w) == EN_KILLFOCUS) WsFieldsCommit();
+            return 0;
+        }
         /* 「常用」字段编排（窗口信息弹窗的两个视图之一） */
         if (id == IDC_CMN_ADD)  { CmnAddDlg(); return 0; }
         if (id == IDC_CMN_DEL)  { CmnDel(); return 0; }
@@ -2014,6 +2792,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (HIWORD(w) == BN_CLICKED || HIWORD(w) == EN_CHANGE) UpdateDirty();
         return 0;
     }
+    case WM_DRAWITEM: {
+        /* 只认「窗口大小」的条目列表 —— 其它控件将来若也改成 owner-draw，
+           走各自的 CtlID 分支，别在这里画错东西。 */
+        const DRAWITEMSTRUCT* di = (const DRAWITEMSTRUCT*)l;
+        if (di && di->CtlID == (UINT)IDC_WS_LIST) { WsDrawRow(di); return 0; }
+        break;
+    }
     case WM_NOTIFY: {
         /* 页签切换（TCN_SELCHANGE 在选完之后发，取当前页即可）：改 g_curTab、
            偏移归零，再走一趟 Layout —— 换页后内容总高变了，旧偏移没有意义；
@@ -2022,6 +2807,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (nm->idFrom == IDC_TAB && nm->code == TCN_SELCHANGE) {
             int t = (int)SendMessageW(g_tab, TCM_GETCURSEL, 0, 0);
             if (t >= 0 && t < TAB_N) g_curTab = t;
+            /* 「窗口大小」页打开时按 mtime 重读 WindowSizes.ini（没有未保存改动
+               才重装；有改动就保留用户正在编辑的表）。 */
+            if (g_curTab == TAB_WINSIZE) WsOnEnter();
             /* 先把页签条的新选中态**立刻**画出来，再干下面那些重活：换页要做
                冻结、整页重排、整帧重画（几十毫秒）；如果等高亮一起排到最后，
                用户看到的就是"点了没反应，过一会儿下划线才跳过去"。这个
@@ -2067,30 +2855,30 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         break;
     }
     case WM_MOUSEMOVE:
-        if (g_pickList >= 0) {          /* 捕获生效期间所有移动都归我们 */
+        if (PickActive()) {             /* 捕获生效期间所有移动都归我们 */
             PickTrack();
             SetCursor(LoadCursorW(NULL, (LPCWSTR)(ULONG_PTR)IDC_CROSS));
             return 0;
         }
         break;
     case WM_LBUTTONDOWN:
-        if (g_pickList >= 0) return 0;  /* 按下不做事，等抬起（见 PickFinish） */
+        if (PickActive()) return 0;     /* 按下不做事，等抬起（见 PickFinish） */
         break;
     case WM_LBUTTONUP:
-        if (g_pickList >= 0) { PickFinish(); return 0; }
+        if (PickActive()) { PickFinish(); return 0; }
         break;
     case WM_RBUTTONDOWN:
     case WM_RBUTTONUP:
     case WM_MBUTTONUP:
-        if (g_pickList >= 0) { PickEnd(); return 0; }   /* 右键/中键 = 取消 */
+        if (PickActive()) { PickEnd(); return 0; }      /* 右键/中键 = 取消 */
         break;
     case WM_CAPTURECHANGED:
         /* 捕获被别人抢走（正常流程不会走到）：也得收掉选窗态，别让高亮框留在屏上。
            自己 PickEnd 里的 ReleaseCapture 也会发这条，那时 g_pickList 已复位，自然跳过。 */
-        if (g_pickList >= 0 && (HWND)l != g_hwnd) {
+        if (PickActive() && (HWND)l != g_hwnd) {
             PickFrame(g_pickHwnd);
             g_pickHwnd = NULL;
-            g_pickList = -1;
+            g_pickList = PICK_NONE;
             SetStatus(L"选窗已取消");
         }
         return 0;
@@ -2143,12 +2931,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
              ③ 否则滚整个表单。
            ★ 返回 0 = 已消费。**不要**在这里重排 / 同步重画：处理得慢，系统就会
              把后续滚轮回落给焦点窗口（背后的程序跟着滚）—— 这条是踩过的坑。 */
-        if (g_pickList >= 0) return 0;
+        if (PickActive()) return 0;
         POINT pt;
         pt.x = (LONG)(short)LOWORD(l);
         pt.y = (LONG)(short)HIWORD(l);
         HWND over = WindowFromPoint(pt);
-        if (ListIndexFromHwnd(over) >= 0 || over == Ctl(IDC_CMN_LIST)) {
+        if (ListIndexFromHwnd(over) >= 0 || over == Ctl(IDC_CMN_LIST) ||
+            over == Ctl(IDC_WS_LIST)) {
             ScrollListBy(over, (int)(short)HIWORD(w));
             return 0;
         }
@@ -2198,7 +2987,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     default:
         return DefWindowProcW(h, m, w, l);
     }
-    /* 选窗态下"不归我们管"的消息（g_pickList < 0）从上面的 break 落到这里 */
+    /* 不在选窗态时"不归我们管"的消息从上面的 break 落到这里 */
     return DefWindowProcW(h, m, w, l);
 }
 
@@ -2298,9 +3087,12 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE hPrev,
     /* 高度按**名单页**给：五份名单竖排约 740 逻辑像素，加上页签条与底部窗框
        一屏放得下（切过去不用滚）；常规页的配置项更矮，天然富余。 */
     /* 宽度贴着内容走：最宽的是名单区标题句（约 490）和"输入框 + 单位 +
-       说明标签"一行（约 500），再留滚动条与边框的余量 —— 再宽的话
-       名单框右侧就是一大块用不上的空白 */
-    int winW = S(560), winH = S(880);
+       说明标签"一行（约 500）。**「窗口大小」页还要放一张 7 列的表**：
+       四个百分比 + 大小 + 时间这 6 列定宽合计 S(514)、列间 S(60)，加上名称列
+       下限 S(120)，一张完整的表至少要 S(694) 的列表客户区宽度 —— 扣掉左右
+       边距与边框，窗口客户区得 S(722) 左右。S(760) 留出一点余量，名称列
+       因此默认 S(140) 上下；窗口还能继续拉宽，名称列跟着变长。 */
+    int winW = S(760), winH = S(880);
     int winX = CW_USEDEFAULT, winY = CW_USEDEFAULT;
     {
         RECT wa;
@@ -2427,6 +3219,72 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE hPrev,
         MakeBtn(hInst, g_form, L"选取窗口", base + 5);   /* 只填输入框，还得点"添加" */
     }
 
+    /* 「窗口大小」页（第五页）：搜索 / 列说明 / 列表 / 四个百分比 + 换算 /
+       保存时间 / 按钮排 / 文件路径。控件不进 kFields（读写走 WinSizeStore*），
+       显隐与落位都在 Layout 里手写。 */
+    MakeLabel(hInst, g_form, L"搜索：", IDC_WS_SEARCH_LAB);
+    {
+        HWND f = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                 WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS |
+                                 ES_AUTOHSCROLL | WS_TABSTOP,
+                                 0, 0, 10, 10, g_form,
+                                 (HMENU)(INT_PTR)IDC_WS_FILTER, hInst, NULL);
+        SendMessageW(f, EM_LIMITTEXT, WINSIZE_NAME_MAX - 1, 0);
+        HookChild(f);
+    }
+    /* 列头：7 个 STATIC，逐列摆位（x 由 WsColumns 唯一决定，见 Layout 的
+       WsPlaceHeader）。数值列右对齐，与数据行一致。 */
+    {
+        static const WCHAR* const kHeadTxt[WS_COL_N] = {
+            L"程序名", L"左 %", L"上 %", L"右 %", L"下 %", L"大小", L"保存时间"
+        };
+        for (int k = 0; k < WS_COL_N; k++) {
+            /* ★ 只取合法的静态文本式样：SS_LEFT(0) / SS_RIGHT(2)。
+               不能写 SS_LEFTNOWORDWRAP | SS_RIGHT —— 0x0C|0x02 = 0x0E 正好是
+               SS_BITMAP，控件会被当成位图静态：不接受 WM_SETFONT、不画文字
+               （实测列头只剩半个残影）。 */
+            DWORD st = WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS |
+                       (k > 0 ? SS_RIGHT : SS_LEFT);
+            CreateWindowExW(0, L"STATIC", kHeadTxt[k], st,
+                            0, 0, 10, 10, g_form,
+                            (HMENU)(INT_PTR)(IDC_WS_HEAD0 + k), hInst, NULL);
+        }
+    }
+    {
+        /* LBS_OWNERDRAWFIXED：整行自绘（WM_DRAWITEM），列宽由 WsColumns 定；
+           LBS_HASSTRINGS：仍让控件保存条目文本（占位行要 LB_GETTEXT 取它，
+           顺带保留键盘首字母定位）。显示不用这段文本，自绘按项数据取整行字段。 */
+        HWND lb = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
+                                  WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS |
+                                  WS_VSCROLL | WS_TABSTOP |
+                                  LBS_OWNERDRAWFIXED | LBS_HASSTRINGS |
+                                  LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+                                  0, 0, 10, 10, g_form,
+                                  (HMENU)(INT_PTR)IDC_WS_LIST, hInst, NULL);
+        HookChild(lb);
+        if (lb) SendMessageW(lb, LB_SETITEMHEIGHT, 0, (LPARAM)S(22));
+    }
+    for (int k = 0; k < WS_EDGE_N; k++) {
+        MakeLabel(hInst, g_form, kWsEdgeLabels[k], IDC_WS_L_LAB + k);
+        HWND e = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                 WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS |
+                                 ES_AUTOHSCROLL | ES_RIGHT | WS_TABSTOP,
+                                 0, 0, 10, 10, g_form,
+                                 (HMENU)(INT_PTR)(IDC_WS_L + k), hInst, NULL);
+        SendMessageW(e, EM_LIMITTEXT, 5, 0);   /* "90.0" */
+        HookChild(e);
+    }
+    MakeLabel(hInst, g_form, L"", IDC_WS_CALC);
+    MakeLabel(hInst, g_form, L"", IDC_WS_TIME);
+    MakeBtn(hInst, g_form, L"从当前窗口重新抓取", IDC_WS_PICK);
+    MakeBtn(hInst, g_form, L"删除", IDC_WS_DEL);
+    MakeBtn(hInst, g_form, L"全部清空", IDC_WS_CLEAR);
+    /* 文件在哪：只读一行完整路径（SS_PATHELLIPSIS 在窄窗口里折中间段） */
+    HookChild(CreateWindowExW(0, L"STATIC", WinSizeStorePath(),
+                              WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | SS_PATHELLIPSIS,
+                              0, 0, 10, 10, g_form,
+                              (HMENU)(INT_PTR)IDC_WS_PATH, hInst, NULL));
+
     /* 底部"窗框"最后建：z 序压在表单内容之上，滚动时挡住溢出的内容 */
     g_footer = CreateWindowExW(WS_EX_CONTROLPARENT, FOOTER_CLASS, L"",
                                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
@@ -2465,7 +3323,7 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE hPrev,
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         /* 选窗态下 Esc 取消：焦点多半在某个按钮/输入框上，主窗口的 WndProc
            收不到这个按键，所以在循环里拦（这是唯一能稳稳看到所有按键的地方） */
-        if (g_pickList >= 0 && msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+        if (PickActive() && msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
             PickEnd();
             SetStatus(L"选窗已取消");
             continue;

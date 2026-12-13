@@ -689,9 +689,12 @@ static void PostAct(int act, int fillAct, int count, BOOL keep) {
                     ? GetForegroundWindow() : NULL;
     /* 控件复制（Caps+C）：要的是**按下那一刻**的光标坐标 —— 用户按下之后
        手一抖，"取的是哪个字"就变了，而这件事全由这个点决定。与 hwnd 同一
-       个快照时机、同一个理由（执行线程是异步的）。 */
+       个快照时机、同一个理由（执行线程是异步的）。
+       窗口大小（Caps+D / Caps+Alt+D）同理：光标决定"指的是哪个窗口"，
+       也必须在这一刻快照，不能等执行线程现读。 */
     j.pt.x = j.pt.y = 0;
-    if (ActHasFlag(act, ACTF_COPYTEXT)) GetCursorPos(&j.pt);
+    if (ActHasFlag(act, ACTF_COPYTEXT) || ActHasFlag(act, ACTF_WINSIZE))
+        GetCursorPos(&j.pt);
     ActPost(&j);
 }
 

@@ -107,6 +107,10 @@ static const ActionDef kActions[] = {
        完全无效。删掉之后 Q（"窗口移到|光标处"）/ V / C 三条在 100%~200% 缩放下
        字号完全一致。 */
     { ACT_PASTEPLAIN, 'V',       0,          -1, ACTF_SINGLE_SHOT | ACTF_NO_SHIFT | ACTF_PASTEPLAIN, "纯文本粘贴(V)", "纯文本|粘贴" },
+    /* 窗口大小（D）：**一个键两个用途** —— 增强模式（按住 Alt）= 保存，
+       否则 = 还原。保存/还原由 ActJob.enh 区分（见 act.c 的 RunJob）。
+       单发：它会读写文件、跨进程 SetWindowPos，长按重复没有意义。 */
+    { ACT_WINSIZE,    'D',       0,          -1, ACTF_SINGLE_SHOT | ACTF_NO_SHIFT | ACTF_WINSIZE, "窗口大小(D)", "还原|窗口大小" },
     /* 系统音量：走普通"发键"通道（outVk = 多媒体键，系统自己处理，与前台程序无关）。
        静音是**开关**：重复一次就多切一次（来回横跳），必须单发 —— 与 Caps(Tab) 同理。
        音量加减是**步进**：长按重复（与真实音量键的手感一致，重复节奏即引擎的

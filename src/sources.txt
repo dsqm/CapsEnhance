@@ -23,3 +23,6 @@ src\plainpaste.c
 src\plain_text.c
 src\toast.c
 src\copy_text.c
+src\winsize.c
+src\winsize_store.c
+src\winsize_pick.c

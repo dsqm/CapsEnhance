@@ -125,6 +125,25 @@ static HWND g_pasteHwnd = NULL;
 void PlainPasteRun(HWND target) { g_pasteRun++; g_pasteHwnd = target; }
 static void ResetPasteRec(void) { g_pasteRun = 0; g_pasteHwnd = NULL; }
 
+/* ---- 窗口大小记忆桩（src/winsize.c 不进本测试）----
+   真实现要量 DWM 视觉边界、跨进程 SetWindowPos、读写 WindowSizes.ini；
+   本测试既不该真的挪窗口，也不该动磁盘。桩成记账之后，能离线钉住的是
+   **接线语义**：D 只接这一个动作、单发、不发键、目标坐标取"按下那一刻"
+   的光标，以及增强模式（Alt）决定 save=TRUE/FALSE（见场景 AQ）。 */
+static int   g_winSizeRun = 0;
+static POINT g_winSizePt;
+static BOOL  g_winSizeSave = FALSE;
+void WinSizeRun(POINT pt, BOOL save) {
+    g_winSizeRun++;
+    g_winSizePt = pt;
+    g_winSizeSave = save;
+}
+static void ResetWinSizeRec(void) {
+    g_winSizeRun = 0;
+    g_winSizePt.x = g_winSizePt.y = 0;
+    g_winSizeSave = FALSE;
+}
+
 
 
 /* ---- 捕获钩子：记录注入的完整事件序列（按下/抬起），并可统计次数 ---- */
@@ -2451,6 +2470,83 @@ int main(void) {
         Sim(CLI_CAPS, FALSE); Pump(20);
         CHECK(g_pasteRun == 1, "AM: 松开 Caps 不重复粘贴");
         Drain();
+    }
+
+    /* ---- 场景AQ：窗口大小记忆（Caps+D 还原 / Caps+Alt+D 保存）----
+       动作本体在 winsize.c（DWM 测量 + SetWindowPos + 读写文件），离线测不了；
+       这里钉住接线与"一个键两个用途"的语义：
+         ① 'D' 只接这一个动作，单发、不吃选区、不发任何键；
+         ② 普通 Caps+D -> save=FALSE；按住 Alt 再按 D -> save=TRUE；
+         ③ 目标坐标必须是**按下那一刻**的光标（main.c 的 PostAct 快照，
+            见 ActJob.pt）—— 执行线程是异步的，现读会指到别处；
+         ④ 两条路径都不能把增强模式留在"按住"状态（ModeDown 残留会让下一次
+            Caps+J 莫名补齐到 3 次）；
+         ⑤ D 抢走之后，C+D+J 里的 J 仍照常单发一次左键。 */
+    {
+        CHECK(ActOfVk('D') == ACT_WINSIZE, "AQ: 触发键 D -> 窗口大小动作");
+        CHECK(ActHasFlag(ACT_WINSIZE, ACTF_WINSIZE) &&
+              ActHasFlag(ACT_WINSIZE, ACTF_SINGLE_SHOT) &&
+              ActHasFlag(ACT_WINSIZE, ACTF_NO_SHIFT),
+              "AQ: 属性 = 由 winsize 执行 + 单发 + 不吃选区修饰");
+        CHECK(ActOutVk(ACT_WINSIZE) == 0, "AQ: 该动作不发任何键");
+        CHECK(ActName(ACT_WINSIZE) && ActName(ACT_WINSIZE)[0] != 0,
+              "AQ: 日志名非空");
+        {
+            const char* label = NULL;
+            for (int i = 0; i < ACT_N; i++)
+                if (kActions[i].act == ACT_WINSIZE) label = kActions[i].label;
+            CHECK(label && label[0] != 0, "AQ: 帮助图上的文案非空");
+        }
+
+        /* ② 普通 Caps+D：还原（save=FALSE），坐标 = 按下那一刻的光标 */
+        Reset();
+        ResetWinSizeRec();
+        SetCursorPos(432, 321);
+        Pump(10);                 /* 让 SetCursorPos 落定再取 before（光标敏感用例的老坑） */
+        POINT before;
+        GetCursorPos(&before);
+
+        Sim(CLI_CAPS, TRUE);  Pump(20);
+        Sim('D', TRUE);       Pump(20);
+        CHECK(g_winSizeRun == 1, "AQ: 按下 Caps+D -> 窗口大小动作一次");
+        CHECK(g_winSizeSave == FALSE, "AQ: 普通模式 = 还原（save=FALSE）");
+        CHECK(g_winSizePt.x == before.x && g_winSizePt.y == before.y,
+              "AQ: 目标坐标 = 按下那一刻的光标（不是执行时现读）");
+        CHECK(!ModeDown(MODE_ENHANCE), "AQ: 普通路径不残留增强模式");
+
+        Sim('D', FALSE);      Pump(20);
+        CHECK(g_winSizeRun == 1, "AQ: 抬起不重复");
+        Sim(CLI_CAPS, FALSE); Pump(20);
+        CHECK(g_winSizeRun == 1, "AQ: 松开 Caps 不重复");
+        Drain();
+
+        /* ③ 按住 Alt 再按 D：保存（save=TRUE） */
+        Reset();
+        ResetWinSizeRec();
+        Sim(CLI_CAPS, TRUE);   Pump(20);
+        KeyAlt(VK_LMENU, TRUE); Pump(20);
+        CHECK(ModeDown(MODE_ENHANCE), "AQ: 按住 Alt -> 增强模式生效");
+        Sim('D', TRUE);        Pump(20);
+        CHECK(g_winSizeRun == 1 && g_winSizeSave == TRUE,
+              "AQ: Caps+Alt+D -> 保存（save=TRUE）");
+
+        Sim('D', FALSE);       Pump(20);
+        KeyAlt(VK_LMENU, FALSE); Pump(20);
+        Sim(CLI_CAPS, FALSE);  Pump(20);
+        CHECK(!ModeDown(MODE_ENHANCE), "AQ: 松开 Alt/Caps 后增强模式无残留");
+        Drain();
+
+        /* ④ D 抢走之后，J 仍照常单发一次左键 */
+        Reset();
+        ResetWinSizeRec();
+        Sim(CLI_CAPS, TRUE); Pump(20);
+        Sim('D', TRUE);      Pump(20);
+        Sim('J', TRUE);      Pump(20);
+        Sim('J', FALSE);     Pump(20);
+        Sim('D', FALSE);     Pump(20);
+        END_SCENE();
+        CHECK(g_winSizeRun == 1, "AQ: C+D 触发一次窗口大小");
+        CHECK(CountVk(VK_LEFT) == 1, "AQ: C+D+J 仍然只发一次左键（D 不吞掉 J）");
     }
 
     /* ---- 场景AI3：系统音量（C+F6 静音 / F7 减 / F8 加）----

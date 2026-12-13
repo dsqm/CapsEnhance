@@ -42,8 +42,10 @@
 #define IDC_INFO_FSIZE   213
 #define IDC_INFO_FONTBTN 214
 
-/* 控件复制（Caps+C）预览浮层：几何 / 字体 / 显示量 / 停留时长（见 config.c 的
-   Copy* 键）。一次占 227..239，中间不跳号，方便一眼看出这一段的归属。
+/* 提示浮层：超级复制（Caps+C）与窗口大小（Caps+Alt+D / Caps+D）共用一个
+   ToastShow，所以几何 / 字体 / 停留时长属于**公共提示**（常规页的「提示浮层」
+   段）；只有显示量（行数 / 字数 / 计数 / 去尾）留在「超级复制」页。
+   一次占 227..239，中间不跳号，方便一眼看出这一段的归属。
    （239 = 字号，是后来补的一行；排在末尾就不必动既有的那些 id。） */
 #define IDC_COPY_STAY      227
 #define IDC_COPY_FAILSTAY  228
@@ -76,6 +78,34 @@
 #define IDC_DEL0   303
 #define IDC_LAB0   304
 #define LIST_STRIDE 10
+
+/* 「窗口大小」页（第五页）：这些控件不进 kFields / kLists（它们读写的是
+   WindowSizes.ini，不是 CapsEnhance.ini 的配置项），显隐与落位在 Layout 里
+   手写一段。
+   ★ 号段必须避开 kFields 的**派生 id**：标签 = id+500（500..739）、单位 =
+   id+600（800..839），所以 700..739 早被占了。240..257 是这段唯一干净的空档
+   （配置项到 239 为止，名单从 300 起）。 */
+#define IDC_WS_FILTER     240   /* 搜索框（按程序名子串过滤） */
+#define IDC_WS_SEARCH_LAB 241
+#define IDC_WS_LIST       243   /* 条目列表（按保存时间倒序；owner-draw 自绘列） */
+#define IDC_WS_L          244   /* 左 %（EDIT，一位小数） */
+#define IDC_WS_T          245
+#define IDC_WS_R          246
+#define IDC_WS_B          247
+#define IDC_WS_L_LAB      248   /* 四个输入框的标签 */
+#define IDC_WS_T_LAB      249
+#define IDC_WS_R_LAB      250
+#define IDC_WS_B_LAB      251
+#define IDC_WS_CALC       252   /* 只读换算结果：= 1512 × 907（按主显示器工作区） */
+#define IDC_WS_TIME       253   /* 只读保存时间 */
+#define IDC_WS_PICK       254   /* 从当前窗口重新抓取（新增 / 覆盖选中） */
+#define IDC_WS_DEL        255
+#define IDC_WS_CLEAR      256
+#define IDC_WS_PATH       257   /* WinSizeStorePath() 的完整路径（只读） */
+/* 列头：程序名 / 左 % / 上 % / 右 % / 下 % / 大小 / 保存时间，各一个 STATIC。
+   列位不在这里定，统一由 settings.c 的 WsColumns 算（与自绘数据行同一份 x）。 */
+#define IDC_WS_HEAD0      258
+#define WS_COL_N          7     /* 列头个数 = 列数（258..264） */
 
 /* ---------- 字段表的一行（定义在 settings.c） ----------
    加一个配置项 = kFields 里加一行（另两处是 config.c 的 kCfg 表与 README 的

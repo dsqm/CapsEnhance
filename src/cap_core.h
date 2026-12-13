@@ -96,6 +96,10 @@
 #define ACT_INFO     24              /* 窗口信息（F5）：拉起独立 exe 列出窗口/进程详情 */
 #define ACT_COPYTEXT 25              /* 超级复制（C）：取光标下控件的文字 -> 剪贴板 -> 预览浮层 */
 #define ACT_PASTEPLAIN 26            /* 纯文本粘贴（V）：剪贴板内容剥掉格式 -> 粘进前台窗口 */
+/* 窗口大小（D）：保存/还原**光标所指程序**的窗口大小。
+   两个用途由 ActJob.enh 区分：增强模式（Caps+Alt+D）= 保存；普通（Caps+D）= 还原。
+   ★ 动作 id 必须 < 32：钩子用 `1 << act` 记"这个触发键正按着"的位图。 */
+#define ACT_WINSIZE 27
 
 #define DIR_LEFT 0
 #define DIR_RIGHT 1
@@ -115,6 +119,8 @@
 #define ACTF_INFO        0x200  /* 窗口信息：由 main.c 直接拉起/前置独立 exe（见 info.c），不走按键发送 */
 #define ACTF_COPYTEXT    0x400  /* 超级复制：交给 textgrab.c（跨进程无障碍查询 + 剪贴板），不走按键发送 */
 #define ACTF_PASTEPLAIN  0x800  /* 纯文本粘贴：交给 plainpaste.c（抢剪贴板 + 注入粘贴键），不走按键发送 */
+#define ACTF_WINSIZE     0x80   /* 窗口大小：交给 winsize.c（DWM 测量 + SetWindowPos），不走按键发送。
+                                   ★ 0x80 是本组标志里唯一剩下的空位，别再分给别的动作。 */
 
 /* ---------- 修饰（和弦）模式 ----------
    按住 C 期间生效的"组合修饰"。**激活键是编译期常量，不读配置**（见下面

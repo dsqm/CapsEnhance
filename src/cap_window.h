@@ -19,6 +19,15 @@ BOOL WinIsFullscreen(HWND hwnd);
                            收缩）。判定**独占全屏/全屏游戏/全屏视频**用。drag（C+拖动）与
                            winmove（C+Q）共用同一条标准 —— 两边都该"不做"的窗口必须一致。 */
 
+/* ---------- 窗口大小记忆（src/winsize.c，Caps+D / Caps+Alt+D） ----------
+   保存/还原**光标所指程序**的窗口大小（以目标显示器工作区为比例）。
+   两个用途由 ActJob.enh 区分：增强模式 = 保存，否则 = 还原。
+   实现分两层：纯模型与存储在 winsize_store.c（只依赖 Win32 文件 API 与
+   RECT，将来的设置程序也要链接它），动作执行在本函数所在的 winsize.c。
+   ★ 分区头按现有约定**不 include** winsize_store.h：需要 WinSizeEntry 的
+     文件（winsize.c / test_winsize.c / 将来的设置页）各自包含它。 */
+void WinSizeRun(POINT pt, BOOL save);
+
 /* ---------- 打开焦点程序所在文件夹（src/folder.c） ----------
    C + \ ：把"前台那个程序所在文件夹"用**系统的标准接口**打开，并选中该 exe 本身
    —— 等价于资源管理器右键的「打开文件所在的位置」。

@@ -85,11 +85,15 @@ rem It links src\config.c: the form reads/writes config values through the
 rem same ConfigGet*/ConfigSet* the main program uses, so ranges and key names
 rem are never duplicated in the UI. settings\settings_int.h holds the field-row
 rem definition.
+rem winsize_pick/store: the "window size" tab reads and writes the SAME
+rem WindowSizes.ini as the main program, using the same capture / ratio /
+rem parsing rules -- so those two modules are linked here too. dwmapi is for
+rem DwmGetWindowAttribute inside winsize_pick.c.
 cl /nologo /O2 /W4 /MT /utf-8 /DUNICODE /D_UNICODE /Brepro /TP /Isrc ^
    /Foobj\ ^
-   settings\settings.c src\config.c ^
+   settings\settings.c src\config.c src\winsize_pick.c src\winsize_store.c ^
    /link /OUT:bin/CapsEnhanceSettings.exe ^
-   user32.lib gdi32.lib shell32.lib advapi32.lib ^
+   user32.lib gdi32.lib shell32.lib advapi32.lib dwmapi.lib ^
    /SUBSYSTEM:WINDOWS
 if errorlevel 1 (
     echo [ERROR] settings build failed

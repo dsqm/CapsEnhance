@@ -180,13 +180,14 @@ static const KeyDef kLayout[] = {
    写死一个"切中文"在这里，用户把配置一改这张图就开始撒谎。 */
 static const char* kFootKey[] = {
     "Caps+滚轮", "Caps+Alt+滚轮", "Caps+Shift+滚轮", "Caps+左键拖动",
-    "单击 Caps", "单击左 Shift", "单击右 Shift",
+    "单击 Caps", "单击左 Shift", "单击右 Shift", "Caps+Alt+D",
 };
 static const char* kFootDesc[] = {
     "快速滚动", "持续滚动", "横向滚动", "移动窗口",
     "切中文", "切英文", "切英文",   /* ← 后三条会被 ini 里的实际配置覆盖 */
+    "保存窗口大小",
 };
-#define FOOTER_N 7      /* 条数**写常量**而不是 sizeof 推导：FOOTER_ROWS 要拿它做除法，
+#define FOOTER_N 8      /* 条数**写常量**而不是 sizeof 推导：FOOTER_ROWS 要拿它做除法，
                            而静态分析器会把"sizeof(数组)/sizeof(元素)"与紧邻的除法
                            混看成 C6384（Pointer sizeof divided by another value）。
                            下面两条 static_assert 盯着"表改了、这个数没改"。 */

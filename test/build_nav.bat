@@ -33,6 +33,9 @@ cl /nologo /O2 /W4 /MT /utf-8 /DUNICODE /D_UNICODE /TP ^
 rem test_plainpaste.c includes src\plain_text.c directly (pure rules: blank / paths / console class)
 cl /nologo /O2 /W4 /MT /utf-8 /DUNICODE /D_UNICODE /TP ^
    /Isrc /c /Foobj\test_plainpaste.obj test\test_plainpaste.c || exit /b 1
+rem test_winsize.c includes src\winsize_store.c directly (pure model + store; no toast/window)
+cl /nologo /O2 /W4 /MT /utf-8 /DUNICODE /D_UNICODE /TP ^
+   /Isrc /c /Foobj\test_winsize.obj test\test_winsize.c || exit /b 1
 cl /nologo /MT /utf-8 /DUNICODE /D_UNICODE ^
    obj\test_nav.obj obj\nav_test.obj obj\navword_test.obj obj\send_test.obj ^
    obj\config_test.obj ^
@@ -60,6 +63,10 @@ rem test_plainpaste.c includes src\plain_text.c directly
 cl /nologo /MT /utf-8 /DUNICODE /D_UNICODE ^
    obj\test_plainpaste.obj ^
    /link /OUT:obj\test\test_plainpaste.exe user32.lib /SUBSYSTEM:CONSOLE || exit /b 1
+rem test_winsize.c includes src\winsize_store.c directly (kernel32 only; user32 for safety)
+cl /nologo /MT /utf-8 /DUNICODE /D_UNICODE ^
+   obj\test_winsize.obj ^
+   /link /OUT:obj\test\test_winsize.exe user32.lib /SUBSYSTEM:CONSOLE || exit /b 1
 echo [OK] compiled. running test_nav (word-jump algorithm)...
 ".\obj\test\test_nav.exe"
 set NAVRC=%errorlevel%
@@ -83,9 +90,14 @@ echo.
 echo [OK] running test_plainpaste (plain-text paste rules)...
 ".\obj\test\test_plainpaste.exe"
 set PLAINRC=%errorlevel%
+echo.
+echo [OK] running test_winsize (window-size model + store)...
+".\obj\test\test_winsize.exe"
+set WINSIZERC=%errorlevel%
 if not "%NAVRC%"=="0" exit /b %NAVRC%
 if not "%SCIRC%"=="0" exit /b %SCIRC%
 if not "%CFGRC%"=="0" exit /b %CFGRC%
 if not "%CHILDRC%"=="0" exit /b %CHILDRC%
 if not "%COPYRC%"=="0" exit /b %COPYRC%
-exit /b %PLAINRC%
+if not "%PLAINRC%"=="0" exit /b %PLAINRC%
+exit /b %WINSIZERC%
