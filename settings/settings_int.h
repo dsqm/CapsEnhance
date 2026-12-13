@@ -89,9 +89,9 @@
 #define IDC_WS_SEARCH_LAB 241
 #define IDC_WS_LIST       243   /* 条目列表（按保存时间倒序；owner-draw 自绘列） */
 #define IDC_WS_L          244   /* 左 %（EDIT，一位小数） */
-#define IDC_WS_T          245
-#define IDC_WS_R          246
-#define IDC_WS_B          247
+#define IDC_WS_T          245   /* 上 % */
+#define IDC_WS_R          246   /* 宽（DIP，整数） */
+#define IDC_WS_B          247   /* 高（DIP，整数） */
 #define IDC_WS_L_LAB      248   /* 四个输入框的标签 */
 #define IDC_WS_T_LAB      249
 #define IDC_WS_R_LAB      250
@@ -102,10 +102,12 @@
 #define IDC_WS_DEL        255
 #define IDC_WS_CLEAR      256
 #define IDC_WS_PATH       257   /* WinSizeStorePath() 的完整路径（只读） */
-/* 列头：程序名 / 左 % / 上 % / 右 % / 下 % / 大小 / 保存时间，各一个 STATIC。
+/* 列头：程序名 / 左 % / 上 % / 宽×高(DIP) / 实际大小 / 保存时间，各一个 STATIC。
    列位不在这里定，统一由 settings.c 的 WsColumns 算（与自绘数据行同一份 x）。 */
 #define IDC_WS_HEAD0      258
-#define WS_COL_N          7     /* 列头个数 = 列数（258..264） */
+#define WS_COL_N          6     /* 列头个数 = 列数（258..263） */
+#define IDC_WS_NOTE       264   /* 列表下的说明（小一号灰字） */
+#define IDC_WS_RESTOREPOS 265   /* 还原窗口位置（kFields 行：只改尺寸 / 连位置一起还原） */
 
 /* ---------- 字段表的一行（定义在 settings.c） ----------
    加一个配置项 = kFields 里加一行（另两处是 config.c 的 kCfg 表与 README 的

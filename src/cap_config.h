@@ -80,6 +80,7 @@ enum {
     CFG_COPY_MAX_CHARS,        /* [General] CopyMaxChars（预览最多显示几字） */
     CFG_COPY_SHOW_COUNT,       /* [General] CopyShowCount（标题行右侧显示 字数·行数） */
     CFG_COPY_STRIP_TAIL,       /* [General] CopyStripTail（复制时去掉尾部空白与换行） */
+    CFG_RESTORE_POS,           /* [General] WindowRestorePos（还原窗口大小时是否同时还原位置） */
     CFG_COUNT
 };
 

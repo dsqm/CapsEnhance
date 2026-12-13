@@ -7,8 +7,15 @@
    的光标坐标（main.c 的 PostAct 快照），不是执行时现读 —— 投递是异步的，
    等这里跑起来时光标可能已经挪走了。排除本进程 / 壳窗口 / 不可见 / 最小化；
    找不到就提示「没找到窗口」，**不回退前台窗口**（用户指哪打哪）。
-   这套"什么算可用窗口 + 视觉矩形 + 工作区"的规则住在 winsize_pick.c：
-   设置页的「从当前窗口重新抓取」也要用同一份（见 winsize_pick.h）。
+   这套"什么算可用窗口 + 视觉矩形 + 工作区 + 最大化按还原态尺寸"的规则住在
+   winsize_pick.c：设置页的「从当前窗口重新抓取」也用同一份。
+
+   保存与还原的口径（见 winsize_store.h）：
+     · 尺寸以 **DIP**（96 DPI 逻辑像素）为主口径，跨设备按 DPI 换算，物理观感
+       接近一致；
+     · 位置是视觉左上角相对工作区的千分比，换分辨率后四周间隙等比缩放；
+     · 只存 exe 名 / 位置 / DIP 尺寸 / 保存时间；"这次是否按还原态尺寸抓的"
+       只用来追加提示，不写进记忆。
 
    测量与写回的两套坐标（AltSnap 的做法）：
      · 量尺寸用**视觉边界**：DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)，
@@ -17,9 +24,11 @@
        一个 delta（视觉矩形 - 窗口矩形），每次都要按当前实测值补回去 ——
        否则每还原一次窗口就小一圈（边框被重复扣掉）。
 
-   还原的收尾：先夹进工作区，再 SetWindowPos(SWP_NOZORDER|SWP_NOACTIVATE)
-   （不抢前台、不改 Z 序），随后回读视觉矩形校验；容差 = 2px × DPI 缩放，
-   不一致重试，最多 3 次。仍不一致就弹失败提示（对方程序可能自己改了尺寸）。
+   还原的收尾：先按当前工作区 / DPI 算出目标视觉矩形（尺寸与位置都在
+   WinSizeToRect 里夹好），再换算成窗口矩形 SetWindowPos(SWP_NOZORDER|
+   SWP_NOACTIVATE)（不抢前台、不改 Z 序），随后回读视觉矩形校验；容差 =
+   2px × DPI 缩放，不一致重试，最多 3 次。仍不一致就弹失败提示（对方程序
+   可能自己改了尺寸）。
 
    ★ 本文件只允许在 act.c 的**执行线程**上调用：SetWindowPos 会等对方窗口
    过程处理完位置变化，对方卡住就能把调用者拖住；主线程是低级键盘钩子的
@@ -39,75 +48,39 @@
 
 /* ---------- 小工具 ---------- */
 
-static void ClassToAnsi(HWND h, char* out, int cap) {
-    out[0] = 0;
-    WCHAR w[64];
-    if (h && GetClassNameW(h, w, 64))
-        WideCharToMultiByte(CP_ACP, 0, w, -1, out, cap, NULL, NULL);
-}
-
 static void NameToAnsi(const WCHAR* name, char* out, int cap) {
     out[0] = 0;
     if (name)
         WideCharToMultiByte(CP_ACP, 0, name, -1, out, cap, NULL, NULL);
 }
 
-static void LogWinSize(const char* tag, HWND h, const WCHAR* exe,
-                       const RECT* vis, const int ratio[4], const RECT* work) {
+static void LogWinSize(const char* tag, const WCHAR* exe,
+                       const RECT* vis, const WinSizeEntry* e, const RECT* work) {
     if (!g_recording.load()) return;
-    char name[128], cls[64];
+    char name[128];
     NameToAnsi(exe, name, (int)sizeof(name));
-    ClassToAnsi(h, cls, (int)sizeof(cls));
-    CapLog("  [窗口大小] %s %s cls=%s 视觉[%ld,%ld..%ld,%ld] "
-           "比例[%d,%d,%d,%d]‰ 工作区[%ld,%ld..%ld,%ld]",
-           tag, name[0] ? name : "?", cls[0] ? cls : "?",
+    CapLog("  [窗口大小] %s %s 视觉[%ld,%ld..%ld,%ld] "
+           "DIP=%d×%d 位置=%d,%d‰ 工作区[%ld,%ld..%ld,%ld]",
+           tag, name[0] ? name : "?",
            (long)vis->left, (long)vis->top, (long)vis->right, (long)vis->bottom,
-           ratio[0], ratio[1], ratio[2], ratio[3],
+           e->wDip, e->hDip, e->left, e->top,
            (long)work->left, (long)work->top, (long)work->right, (long)work->bottom);
 }
 
 /* ---------- 保存 ---------- */
 
 static void DoSave(HWND h, const WCHAR* exe) {
-    /* 工作区 / 视觉矩形 / 比例都从 winsize_pick.c 取（与设置页共用同一份规则）。 */
-    RECT work;
-    if (!WinSizePickCapture(h, NULL, NULL, &work)) {
-        ToastShow(TRUE, L"保存失败", NULL, L"拿不到窗口所在显示器的工作区");
+    WinSizeEntry e;
+    BOOL fromNormal = FALSE;
+    if (!WinSizePickCapture(h, &e, &fromNormal)) {
+        ToastShow(TRUE, L"保存失败", NULL, L"拿不到窗口的大小或工作区");
         return;
     }
-
-    const BOOL wasMax = IsZoomed(h) != FALSE;
-    const BOOL wasMin = IsIconic(h) != FALSE;
-
-    RECT wr;
-    if (!GetWindowRect(h, &wr)) {
-        ToastShow(TRUE, L"保存失败", NULL, L"读不到窗口位置");
-        return;
-    }
-    RECT cur;
-    if (!WinSizePickCapture(h, NULL, &cur, NULL)) cur = wr;
-
-    RECT vis = cur;
-    if (wasMax || wasMin) {
-        /* 最大化/最小化：GetWindowRect 不是还原尺寸，用 rcNormalPosition
-           作为窗口矩形，再把当前实测的 delta 加回去反推视觉矩形。 */
-        RECT win = wr;
-        WINDOWPLACEMENT wp;
-        memset(&wp, 0, sizeof(wp));
-        wp.length = sizeof(wp);
-        if (GetWindowPlacement(h, &wp)) win = wp.rcNormalPosition;
-
-        vis.left   = win.left   + (cur.left   - wr.left);
-        vis.top    = win.top    + (cur.top    - wr.top);
-        vis.right  = win.right  + (cur.right  - wr.right);
-        vis.bottom = win.bottom + (cur.bottom - wr.bottom);
-    }
-
-    int ratio[4];
-    WinSizeRatioFromRect(&vis, &work, ratio);
+    /* 名字 = 主程序认定的 exe 名（pick 取的是同一进程，这里只是兜底一致）。 */
+    wcsncpy_s(e.name, WINSIZE_NAME_MAX, exe, _TRUNCATE);
 
     const BOOL existed = (WinSizeStoreFind(exe) != NULL);
-    if (!WinSizeStorePut(exe, ratio)) {
+    if (!WinSizeStorePut(&e)) {
         const WCHAR* why = (WinSizeStoreLastError() == WINSIZE_ERR_FULL)
                                ? L"记忆表已满（1MB 上限）"
                                : L"写入 WindowSizes.ini 失败";
@@ -117,21 +90,28 @@ static void DoSave(HWND h, const WCHAR* exe) {
         return;
     }
 
-    int vw = (int)(vis.right - vis.left);
-    int vh = (int)(vis.bottom - vis.top);
-    int ww = (int)(work.right - work.left);
-    int wh = (int)(work.bottom - work.top);
-    int pw = (ww > 0) ? (vw * 100 / ww) : 0;
-    int ph = (wh > 0) ? (vh * 100 / wh) : 0;
-
     WCHAR body[256];
-    _snwprintf_s(body, _countof(body), _TRUNCATE,
-                 L"%d × %d · %d%% × %d%%", vw, vh, pw, ph);
-    if (wasMax || wasMin)
+    _snwprintf_s(body, _countof(body), _TRUNCATE, L"%d × %d DIP", e.wDip, e.hDip);
+    if (fromNormal)
         wcscat_s(body, _countof(body), L"（按还原态尺寸保存）");
 
     ToastShow(FALSE, existed ? L"已更新窗口大小" : L"已保存窗口大小", exe, body);
-    LogWinSize(wasMax || wasMin ? "保存(还原态)" : "保存", h, exe, &vis, ratio, &work);
+
+    {
+        /* 日志里的视觉矩形由工作区 + 位置比例 + DIP 尺寸按当前 DPI 反推。 */
+        RECT work;
+        if (WinSizePickWork(h, &work)) {
+            const int dpi = WinSizePickDpi(h);
+            const int ww = (int)(work.right - work.left);
+            const int wh = (int)(work.bottom - work.top);
+            RECT vis;
+            vis.left = work.left + ((ww > 0) ? MulDiv(e.left, ww, WINSIZE_RATIO_SCALE) : 0);
+            vis.top  = work.top  + ((wh > 0) ? MulDiv(e.top,  wh, WINSIZE_RATIO_SCALE) : 0);
+            vis.right  = vis.left + MulDiv(e.wDip, dpi, 96);
+            vis.bottom = vis.top  + MulDiv(e.hDip, dpi, 96);
+            LogWinSize(fromNormal ? "保存(还原态)" : "保存", exe, &vis, &e, &work);
+        }
+    }
 }
 
 /* ---------- 还原 ---------- */
@@ -154,8 +134,7 @@ static void DoRestore(HWND h, const WCHAR* exe) {
         }
         return;
     }
-    int ratio[4];
-    memcpy(ratio, e->ratio, sizeof(ratio));
+    WinSizeEntry mem = *e;      /* 只读快照：后面重试不再碰表 */
 
     /* 最大化/最小化先还原：最大化窗口的位置由系统按屏算，最小化窗口的
        GetWindowRect 不是它的还原位置 —— 两种都得先变成普通窗口再摆。 */
@@ -167,18 +146,27 @@ static void DoRestore(HWND h, const WCHAR* exe) {
     }
 
     RECT work;
-    if (!WinSizePickCapture(h, NULL, NULL, &work)) {
+    if (!WinSizePickWork(h, &work)) {
         ToastShow(TRUE, L"调整失败", NULL, L"拿不到窗口所在显示器的工作区");
         return;
     }
+    const int dpi = WinSizePickDpi(h);
 
+    /* 目标视觉矩形：尺寸按 DIP×当前 DPI，位置按当前工作区比例；
+       尺寸的 95% 上限与 100 DIP 下限、整窗夹进工作区都在这里。 */
     RECT want;
-    WinSizeRectFromRatio(ratio, &work, &want);
-    WinSizeClampIntoWork(&want, &work);
+    if (!WinSizeToRect(&mem, &work, dpi, &want)) {
+        ToastShow(TRUE, L"调整失败", NULL, L"保存的尺寸不可用");
+        return;
+    }
+    /* 「只改尺寸」（设置里取消勾选「还原窗口位置」）：尺寸用算好的目标，
+       位置取窗口当前的视觉左上角；只有超出工作区时才把必要的量挪回来。 */
+    if (!CfgBool(CFG_RESTORE_POS)) {
+        RECT curVis;
+        if (WinSizePickVisual(h, &curVis)) WinSizeKeepPosition(&want, &curVis, &work);
+    }
 
-    UINT dpi = GetDpiForWindow(h);
-    if (dpi == 0) dpi = 96;
-    int tol = MulDiv(2, (int)dpi, 96);
+    int tol = MulDiv(2, dpi, 96);
     if (tol < 2) tol = 2;
 
     BOOL ok = FALSE;
@@ -187,7 +175,7 @@ static void DoRestore(HWND h, const WCHAR* exe) {
     for (int i = 0; i < WINSIZE_TRIES; i++) {
         RECT wr, cur;
         if (!GetWindowRect(h, &wr)) break;
-        if (!WinSizePickCapture(h, NULL, &cur, NULL)) cur = wr;
+        if (!WinSizePickVisual(h, &cur)) cur = wr;
 
         /* 把视觉目标换算成窗口矩形目标：delta = 视觉 - 窗口 */
         const LONG dl = cur.left   - wr.left;
@@ -199,7 +187,7 @@ static void DoRestore(HWND h, const WCHAR* exe) {
         int w  = (int)((want.right  - want.left) - (dr - dl));
         int hh = (int)((want.bottom - want.top)  - (db - dt));
         if (w <= 0 || hh <= 0) {
-            if (!WinSizePickCapture(h, NULL, &got, NULL)) GetWindowRect(h, &got);
+            if (!WinSizePickVisual(h, &got)) GetWindowRect(h, &got);
             break;
         }
 
@@ -207,12 +195,12 @@ static void DoRestore(HWND h, const WCHAR* exe) {
                           SWP_NOZORDER | SWP_NOACTIVATE)) {
             /* 被拒（UIPI / 对方窗口已销毁）：把当前实际尺寸带回去，
                失败提示里的"实际 ×"才有意义。 */
-            if (!WinSizePickCapture(h, NULL, &got, NULL)) GetWindowRect(h, &got);
+            if (!WinSizePickVisual(h, &got)) GetWindowRect(h, &got);
             break;
         }
         Sleep(WINSIZE_SETTLE);
 
-        if (!WinSizePickCapture(h, NULL, &got, NULL)) {
+        if (!WinSizePickVisual(h, &got)) {
             if (!GetWindowRect(h, &got)) break;
         }
         if (EdgesNear(&got, &want, tol)) { ok = TRUE; break; }
@@ -227,13 +215,13 @@ static void DoRestore(HWND h, const WCHAR* exe) {
         WCHAR body[128];
         _snwprintf_s(body, _countof(body), _TRUNCATE, L"%d × %d", gw, gh);
         ToastShow(FALSE, L"已还原窗口大小", exe, body);
-        LogWinSize("还原", h, exe, &got, ratio, &work);
+        LogWinSize("还原", exe, &got, &mem, &work);
     } else {
         WCHAR body[192];
         _snwprintf_s(body, _countof(body), _TRUNCATE,
                      L"实际 %d × %d（目标 %d × %d）", gw, gh, tw, th);
         ToastShow(TRUE, L"调整失败", NULL, body);
-        LogWinSize("还原失败", h, exe, &got, ratio, &work);
+        LogWinSize("还原失败", exe, &got, &mem, &work);
     }
 }
 
@@ -265,7 +253,7 @@ void WinSizeRun(POINT pt, BOOL save) {
         return;
     }
 
-    /* 每次动作之前同步一次：设置页（下一笔）改完文件不用重启主程序。 */
+    /* 每次动作之前同步一次：设置页改完文件不用重启主程序。 */
     WinSizeStoreInit();
     WinSizeStoreReloadIfChanged();
 

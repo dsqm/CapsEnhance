@@ -3,12 +3,14 @@
    （src/winsize_store.c）：这一层不含 toast / 窗口 / cap.h 全局状态，
    可以直接当一个普通 TU 编出来验。
 
-   要钉住的四类事（都是改一行就可能悄悄坏掉的）：
-     ① 比例往返：同一工作区 rect -> ratio -> rect 必须完全一致；
-     ② 跨分辨率：1920×1080 存的比例，换到 2560×1440 后每条边距误差 ≤1px；
-     ③ 夹紧：越界比例经 WinSizeClampIntoWork 后必须整窗落在工作区内；
-     ④ 行解析/格式化与表操作：合法行往返、坏行逐行跳过、增删改查与
-        落盘文本的形状。 */
+   要钉住的几类事（都是改一行就可能悄悄坏掉的）：
+     ① 一行式往返：合法行 -> 解析 -> 再格式化，字符串一字不差；
+     ② 读取容错：BOM / CRLF & LF / 小写段名 / 两侧空格 / 坏行逐条跳过；
+        `[WindowSize]` 之外的段不读；
+     ③ 几何：同屏同 DPI 往返误差 ≤1px；跨 DPI 按 DIP 等比换算；
+     ④ 夹紧：尺寸超工作区 95% 压到 95%、DIP 很小时按 100 DIP 下限放大、
+        位置越界时整窗夹回工作区；
+     ⑤ 表操作：Put/Find/Delete/ReplaceAll/Count 与落盘文本的形状。 */
 
 #include <windows.h>
 #include <stdio.h>
@@ -30,7 +32,7 @@ static int fails = 0;
 
 static int AbsI(int v) { return v < 0 ? -v : v; }
 
-/* 直接写一份原始文件（UTF-8 字节），供"大小写段名 / CRLF / 坏行"用。 */
+/* 直接写一份原始文件（UTF-8 字节），供"小写段名 / CRLF / BOM / 坏行"用。 */
 static BOOL WriteRaw(const char* bytes) {
     HANDLE f = CreateFileW(WinSizeStorePath(), GENERIC_WRITE, 0, NULL,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -60,110 +62,202 @@ static BOOL ReadRaw(char* out, int cap) {
     return TRUE;
 }
 
+/* 一条 9 字段的 entry。 */
+static void FillEntry(WinSizeEntry* e) {
+    memset(e, 0, sizeof(*e));
+    wcscpy_s(e->name, WINSIZE_NAME_MAX, L"chrome.exe");
+    e->left   = 83;                    /* 8.3% */
+    e->top    = 42;                    /* 4.2% */
+    e->wDip   = 1200;
+    e->hDip   = 800;
+    e->dpi    = 175;
+    e->maximized = 1;
+    wcscpy_s(e->cls, WINSIZE_CLASS_MAX, L"Chrome_WidgetWin_1");
+    e->work.left = 0; e->work.top = 0; e->work.right = 2560; e->work.bottom = 1516;
+    e->savedAt = 1765432100LL;
+}
+
+static BOOL EntryEqual(const WinSizeEntry* a, const WinSizeEntry* b) {
+    return wcscmp(a->name, b->name) == 0
+        && wcscmp(a->cls, b->cls) == 0
+        && a->left == b->left && a->top == b->top
+        && a->wDip == b->wDip && a->hDip == b->hDip
+        && a->dpi == b->dpi && a->maximized == b->maximized
+        && EqualRect(&a->work, &b->work)
+        && a->savedAt == b->savedAt;
+}
+
 int main(void) {
-    printf("winsize_store: 比例往返\n");
-    {
-        RECT work = { 0, 0, 1920, 1080 };
-        RECT vis  = { 100, 50, 1300, 850 };
-        int ratio[4];
-        WinSizeRatioFromRect(&vis, &work, ratio);
-        RECT back;
-        WinSizeRectFromRatio(ratio, &work, &back);
-        EXPECT(EqualRect(&vis, &back) != FALSE,
-               "同一工作区 rect -> ratio -> rect 完全一致");
-        EXPECT(ratio[0] == 52 && ratio[1] == 46 && ratio[2] == 323 && ratio[3] == 213,
-               "千分比数值正确（左 52 / 上 46 / 右 323 / 下 213）");
-    }
-
-    printf("winsize_store: 跨分辨率\n");
-    {
-        RECT work1 = { 0, 0, 1920, 1080 };
-        RECT vis1  = { 100, 50, 1300, 850 };
-        int ratio[4];
-        WinSizeRatioFromRect(&vis1, &work1, ratio);
-
-        RECT work2 = { 0, 0, 2560, 1440 };
-        RECT vis2;
-        WinSizeRectFromRatio(ratio, &work2, &vis2);
-
-        /* 期望边距 = 原边距按工作区尺寸等比缩放（整数除法即可，误差只可能
-           来自 1px 的取整）。 */
-        int l = (int)(vis2.left   - work2.left);
-        int t = (int)(vis2.top    - work2.top);
-        int r = (int)(work2.right - vis2.right);
-        int b = (int)(work2.bottom- vis2.bottom);
-        int el = 100 * 2560 / 1920;
-        int et =  50 * 1440 / 1080;
-        int er = 620 * 2560 / 1920;
-        int eb = 230 * 1440 / 1080;
-        EXPECT(AbsI(l - el) <= 1, "换到 2560×1440：左边距误差 ≤1px");
-        EXPECT(AbsI(t - et) <= 1, "换到 2560×1440：上边距误差 ≤1px");
-        EXPECT(AbsI(r - er) <= 1, "换到 2560×1440：右边距误差 ≤1px");
-        EXPECT(AbsI(b - eb) <= 1, "换到 2560×1440：下边距误差 ≤1px");
-    }
-
-    printf("winsize_store: 夹紧\n");
-    {
-        RECT work = { 0, 0, 1920, 1080 };
-        int bad[4] = { -5000, -5000, 5000, 5000 };   /* 左右都越界 */
-        RECT r;
-        WinSizeRectFromRatio(bad, &work, &r);
-        WinSizeClampIntoWork(&r, &work);
-        EXPECT(r.left >= work.left && r.top >= work.top &&
-               r.right <= work.right && r.bottom <= work.bottom &&
-               r.right >= r.left && r.bottom >= r.top,
-               "越界比例夹紧后整窗落在工作区内");
-
-        int huge[4] = { 20000, 20000, 20000, 20000 };
-        WinSizeRectFromRatio(huge, &work, &r);
-        WinSizeClampIntoWork(&r, &work);
-        EXPECT(r.left >= work.left && r.top >= work.top &&
-               r.right <= work.right && r.bottom <= work.bottom &&
-               r.right >= r.left && r.bottom >= r.top,
-               "极端比例（±2000%）也不会把矩形甩到工作区外");
-    }
-
-    printf("winsize_store: 行解析 / 格式化\n");
+    printf("winsize_store: 一行式往返（9 字段）\n");
     {
         WinSizeEntry e;
         memset(&e, 0, sizeof(e));
-        wcscpy_s(e.name, WINSIZE_NAME_MAX, L"chrome.exe");
-        e.ratio[0] = 83; e.ratio[1] = 42; e.ratio[2] = 83; e.ratio[3] = 111;
-        e.savedAt = 1765432100LL;
+        const WCHAR* line9 =
+            L"chrome.exe = 8.3,4.2,1200,800,175,1,"
+            L"Chrome_WidgetWin_1,0:0:2560:1516,1765432100";
+        EXPECT(ParseEntryLine(line9, &e), "解析合法行");
+        EXPECT(wcscmp(e.name, L"chrome.exe") == 0 &&
+               e.left == 83 && e.top == 42 &&
+               e.wDip == 1200 && e.hDip == 800 &&
+               e.dpi == 175 && e.maximized == 1,
+               "前 6 个字段全部正确（比例 / DIP / DPI / 最大化）");
+        EXPECT(wcscmp(e.cls, L"Chrome_WidgetWin_1") == 0 &&
+               e.work.left == 0 && e.work.top == 0 &&
+               e.work.right == 2560 && e.work.bottom == 1516 &&
+               e.savedAt == 1765432100LL,
+               "类名 / 工作区 / 保存时间正确");
 
-        WCHAR line[256];
-        int n = WinSizeFormatLine(e.name, e.ratio, e.savedAt, line, 256);
-        EXPECT(n > 0 && wcscmp(line, L"chrome.exe = 8.3,4.2,8.3,11.1,1765432100") == 0,
-               "格式化 = 名字 = 百分比(一位小数)…,Unix 秒");
+        WCHAR line[512];
+        int n = FormatEntryLine(&e, line, (int)_countof(line));
+        EXPECT(n > 0 && wcscmp(line, line9) == 0,
+               "再格式化与输入行一字不差");
 
-        WinSizeEntry got;
-        EXPECT(WinSizeParseLine(line, &got) &&
-               wcscmp(got.name, L"chrome.exe") == 0 &&
-               got.ratio[0] == 83 && got.ratio[1] == 42 &&
-               got.ratio[2] == 83 && got.ratio[3] == 111 &&
-               got.savedAt == 1765432100LL,
-               "合法行往返一致");
+        /* 两侧空白 / 负比例 / 空类名也能读，格式化后仍规范。 */
+        WinSizeEntry neg;
+        memset(&neg, 0, sizeof(neg));
+        EXPECT(ParseEntryLine(L"  foo.exe   =   -1.5 , 0.0 , 640 , 480 ,"
+                              L" 144 , 0 , , -10:-20:900:700 , 42  ", &neg),
+               "两侧空白、负比例与空串字段可解析");
+        EXPECT(neg.left == -15 && neg.top == 0 && neg.wDip == 640 &&
+               neg.hDip == 480 &&
+               neg.dpi == 144 && neg.maximized == 0 &&
+               neg.cls[0] == 0 &&
+               neg.work.left == -10 && neg.work.top == -20 &&
+               neg.work.right == 900 && neg.work.bottom == 700 &&
+               neg.savedAt == 42,
+               "空白 / 负比例 / 空串 / 工作区解析结果正确");
 
-        EXPECT(WinSizeParseLine(L"  chrome.exe  =  8.3 , 4.2 ,8.3, 11.1 , 1765432100 ",
-                                &got) &&
-               wcscmp(got.name, L"chrome.exe") == 0 && got.ratio[1] == 42,
-               "等号/逗号两侧的空格都能容忍");
+        int m = FormatEntryLine(&neg, line, (int)_countof(line));
+        EXPECT(m > 0 && wcscmp(line, L"foo.exe = -1.5,0.0,640,480,144,0,,"
+                                     L"-10:-20:900:700,42") == 0,
+               "空类名格式化后仍有逗号占位");
 
-        EXPECT(!WinSizeParseLine(L"chrome.exe = 8.3,4.2,8.3", &got),
-               "缺字段的坏行被跳过");
-        EXPECT(!WinSizeParseLine(L"chrome.exe = abc,4.2,8.3,11.1,1", &got),
-               "非数字字段被跳过");
-        EXPECT(!WinSizeParseLine(L"chrome.exe = 8.3,4.2,8.3,11.1", &got),
-               "缺少保存时间的行被跳过");
-        EXPECT(!WinSizeParseLine(L"big.exe = 2000.1,1.0,1.0,1.0,1", &got),
-               "比例超出 ±2000% 的行被跳过");
-        EXPECT(!WinSizeParseLine(L"; 注释", &got) &&
-               !WinSizeParseLine(L"", &got) &&
-               !WinSizeParseLine(L"[WindowSize]", &got),
-               "注释 / 空行 / 段头都不是数据行");
+        /* 多于 9 个字段：只取前 9 个，多余忽略（给以后加字段留余地）。 */
+        WinSizeEntry more;
+        memset(&more, 0, sizeof(more));
+        EXPECT(ParseEntryLine(L"many.exe = 1.0,2.0,640,480,96,0,C,"
+                              L"0:0:1920:1080,123,extra,junk", &more),
+               "多于 9 个字段仍可解析");
+        EXPECT(more.savedAt == 123 && wcscmp(more.cls, L"C") == 0,
+               "多余的字段被忽略，前 9 个不受影响");
     }
 
-    printf("winsize_store: 表增删改（真实读写 WindowSizes.ini）\n");
+    printf("winsize_store: 文件读取的容错\n");
+    {
+        /* UTF-8 BOM + 小写段名 + CRLF/LF 混用 + 两侧空格 + 各类坏行 + 别的段 */
+        const char* body =
+            "\xEF\xBB\xBF"
+            "; comment\r\n"
+            "\r\n"
+            "[windowsize]\r\n"
+            "  chrome.exe = 8.3,4.2,1200,800,175,1,Chrome_WidgetWin_1,0:0:2560:1516,1765432100  \r\n"
+            "noclass.exe = 1.0,1.0,300,200,96,0,,0:0:1:1,55\r\n"          /* 空类名 */
+            "notepad.exe = 1.0,2.0,640,480,96,0,x,0:0:1920:1040\r\n"      /* 只有 8 段 */
+            "bad1.exe = 1.0,2.0,abc,480,96,0,x,0:0:1:1,123\r\n"           /* 宽不是数字 */
+            "bad2.exe = 3000.0,2.0,640,480,96,0,x,0:0:1:1,123\r\n"        /* 比例越界 */
+            "bad3.exe = 1.0,2.0,0,480,96,0,x,0:0:1:1,123\r\n"             /* 宽为 0 */
+            "bad4.exe = 1.0,2.0,640,0,96,0,x,0:0:1:1,123\r\n"             /* 高为 0 */
+            "bad5.exe = 1.0,2.0,640,480,96,2,x,0:0:1:1,123\r\n"           /* 最大化非 0/1 */
+            "bad6.exe = 1.0,2.0,640,480,96,0,x,0:0:2560,123\r\n"          /* 工作区缺一段 */
+            "bad7.exe = 1.0,2.0,640,480,,0,x,0:0:1:1,123\r\n"             /* 空 DPI */
+            "this is not a key value line\r\n"
+            "extra.exe = 9.0,9.0,700,500,96,0,Extra,0:0:1:1,111,99,88\n"  /* LF + 多余字段 */
+            "[other]\r\n"
+            "other.exe = 5.0,5.0,800,600,96,0,x,0:0:1:1,999\r\n";         /* 别的段不读 */
+        EXPECT(WinSizeStoreClearAll(), "清空，准备写原始文件");
+        EXPECT(WriteRaw(body), "写一份带 BOM / 大小写段名 / 坏行 / 别的段的原始文件");
+        WinSizeStoreReloadIfChanged();
+
+        EXPECT(WinSizeStoreCount() == 3, "只留下 3 条合法行，坏行逐条跳过");
+        const WinSizeEntry* c = WinSizeStoreFind(L"CHROME.EXE");
+        EXPECT(c && c->left == 83 && c->top == 42 &&
+               c->wDip == 1200 && c->hDip == 800 &&
+               c->dpi == 175 && c->maximized == 1 &&
+               wcscmp(c->cls, L"Chrome_WidgetWin_1") == 0 &&
+               c->work.left == 0 && c->work.top == 0 &&
+               c->work.right == 2560 && c->work.bottom == 1516 &&
+               c->savedAt == 1765432100LL,
+               "BOM + CRLF + 小写段名 + 两侧空格都能读（含快照字段）");
+        const WinSizeEntry* nc = WinSizeStoreFind(L"noclass.exe");
+        EXPECT(nc && nc->cls[0] == 0, "空类名按空串收下");
+        const WinSizeEntry* x = WinSizeStoreFind(L"extra.exe");
+        EXPECT(x && x->wDip == 700 && x->hDip == 500 && x->savedAt == 111,
+               "LF 行尾与多余字段：前 9 个照常读");
+        EXPECT(WinSizeStoreFind(L"notepad.exe") == NULL, "少于 9 个字段的行被跳过");
+        EXPECT(WinSizeStoreFind(L"bad1.exe") == NULL, "非数字宽度被跳过");
+        EXPECT(WinSizeStoreFind(L"bad2.exe") == NULL, "比例越界被跳过");
+        EXPECT(WinSizeStoreFind(L"bad3.exe") == NULL, "宽为 0 被跳过");
+        EXPECT(WinSizeStoreFind(L"bad4.exe") == NULL, "高为 0 被跳过");
+        EXPECT(WinSizeStoreFind(L"bad5.exe") == NULL, "最大化非 0/1 被跳过");
+        EXPECT(WinSizeStoreFind(L"bad6.exe") == NULL, "工作区 l:t:r:b 坏格式被跳过");
+        EXPECT(WinSizeStoreFind(L"bad7.exe") == NULL, "空的数字字段被跳过");
+        EXPECT(WinSizeStoreFind(L"other.exe") == NULL, "[WindowSize] 之外的段不读");
+    }
+printf("winsize_store: 几何往返 / 跨 DPI\n");
+    {
+        RECT work = { 0, 0, 1920, 1080 };
+        RECT vis  = { 100, 50, 1300, 850 };
+        WinSizeEntry e;
+        memset(&e, 0, sizeof(e));
+        WinSizeFromRect(&vis, &work, 96, &e.left, &e.top, &e.wDip, &e.hDip);
+        EXPECT(e.left == 52 && e.top == 46, "位置千分比正确（左 52 / 上 46）");
+        EXPECT(e.wDip == 1200 && e.hDip == 800, "96 DPI 下 DIP = 像素（1200 × 800）");
+
+        RECT back;
+        EXPECT(WinSizeToRect(&e, &work, 96, &back), "WinSizeToRect 成功");
+        EXPECT(AbsI((int)(back.left - vis.left)) <= 1 &&
+               AbsI((int)(back.top - vis.top)) <= 1 &&
+               AbsI((int)(back.right - vis.right)) <= 1 &&
+               AbsI((int)(back.bottom - vis.bottom)) <= 1,
+               "同屏同 DPI 往返误差 ≤1px");
+
+        /* 跨 DPI：同一个 1200×800 DIP，在 192 DPI 上应是 2400×1600 像素。 */
+        RECT work2 = { 0, 0, 3840, 2160 };
+        RECT hi;
+        EXPECT(WinSizeToRect(&e, &work2, 192, &hi), "192 DPI 下 WinSizeToRect 成功");
+        EXPECT(AbsI((int)(hi.right - hi.left) - 2400) <= 1 &&
+               AbsI((int)(hi.bottom - hi.top) - 1600) <= 1,
+               "跨 DPI：1200×800 DIP -> 2400×1600 px（±1px）");
+
+        /* 反向：192 DPI 下 2400×1600 像素 -> 1200×800 DIP。 */
+        int l, t, wd, hd;
+        WinSizeFromRect(&hi, &work2, 192, &l, &t, &wd, &hd);
+        EXPECT(wd == 1200 && hd == 800, "FromRect 反向：192 DPI 像素 -> DIP 正确");
+    }
+
+    printf("winsize_store: 尺寸 / 位置夹紧\n");
+    {
+        RECT work = { 0, 0, 1920, 1080 };
+        WinSizeEntry e;
+        memset(&e, 0, sizeof(e));
+
+        e.wDip = 2000; e.hDip = 2000;          /* 超过工作区 95% */
+        RECT r;
+        EXPECT(WinSizeToRect(&e, &work, 96, &r), "超大尺寸仍返回可用矩形");
+        EXPECT(r.right - r.left == 1920 * 95 / 100 &&
+               r.bottom - r.top == 1080 * 95 / 100,
+               "尺寸超工作区 95% 时被压到 95%");
+
+        e.wDip = 30; e.hDip = 30;              /* 绝对下限 100 DIP */
+        EXPECT(WinSizeToRect(&e, &work, 96, &r), "极小 DIP 仍返回可用矩形");
+        EXPECT(r.right - r.left == 100 && r.bottom - r.top == 100,
+               "DIP 30 时按 100 DIP 下限放大（不按工作区百分比撑大）");
+
+        e.wDip = 1200; e.hDip = 800;
+        e.left = 5000; e.top = 5000;           /* 500%：越界 */
+        EXPECT(WinSizeToRect(&e, &work, 96, &r), "越界位置仍返回可用矩形");
+        EXPECT(r.left == work.right - 1200 && r.top == work.bottom - 800 &&
+               r.right <= work.right && r.bottom <= work.bottom,
+               "位置越界时整窗夹回工作区");
+
+        RECT badWork = { 0, 0, 0, 0 };
+        EXPECT(!WinSizeToRect(&e, &badWork, 96, &r), "工作区尺寸为 0 -> 返回 FALSE");
+
+        e.wDip = 0;
+        EXPECT(!WinSizeToRect(&e, &work, 96, &r), "宽 DIP <= 0 -> 返回 FALSE");
+    }
+
+    printf("winsize_store: 表增删改与落盘形状\n");
     {
         const WCHAR* path = WinSizeStorePath();
         EXPECT(path && wcsstr(path, L"WindowSizes.ini") != NULL,
@@ -172,27 +266,47 @@ int main(void) {
         EXPECT(WinSizeStoreClearAll(), "先清空");
         EXPECT(WinSizeStoreCount() == 0, "清空后条数为 0");
 
-        int a[4] = { 83, 42, 83, 111 };
-        EXPECT(WinSizeStorePut(L"chrome.exe", a), "Put chrome.exe");
-        EXPECT(WinSizeStoreCount() == 1, "Count = 1");
-        const WinSizeEntry* e = WinSizeStoreFind(L"CHROME.EXE");
-        EXPECT(e && e->ratio[0] == 83 && e->savedAt > 0,
-               "Find 大小写不敏感，savedAt 已填 Unix 秒");
+        WinSizeEntry a;
+        FillEntry(&a);
+        EXPECT(WinSizeStoreReplaceAll(&a, 1), "ReplaceAll 写入一条（保留 savedAt）");
 
-        int b[4] = { 10, 20, 30, 40 };
-        EXPECT(WinSizeStorePut(L"chrome.exe", b), "同名再 Put（覆盖）");
-        EXPECT(WinSizeStoreCount() == 1, "覆盖不增加条数");
-        e = WinSizeStoreFind(L"chrome.exe");
-        EXPECT(e && e->ratio[0] == 10 && e->ratio[3] == 40, "覆盖后比例已更新");
-
-        char text[4096];
+        char text[8192];
         EXPECT(ReadRaw(text, (int)sizeof(text)) &&
-               strstr(text, "[WindowSize]") != NULL &&
-               strstr(text, "chrome.exe = 1.0,2.0,3.0,4.0,") != NULL,
-               "落盘文本：段名 + 一位小数的百分比 + Unix 秒");
+               strstr(text, "[WindowSize]") != NULL,
+               "落盘文本含 [WindowSize] 段");
+        EXPECT(strstr(text, "chrome.exe = 8.3,4.2,1200,800,175,1,"
+                            "Chrome_WidgetWin_1,0:0:2560:1516,1765432100") != NULL,
+               "落盘是一行 9 字段：比例 / DIP / DPI / 最大化 / 类名 / 工作区 / 时间");
+        EXPECT(strstr(text, "WidthDip") == NULL &&
+               strstr(text, "WidthPx") == NULL &&
+               strstr(text, "Class=") == NULL &&
+               strstr(text, "Monitor=") == NULL &&
+               strstr(text, "Title=") == NULL,
+               "旧的 Key=Value 写法不再出现");
 
-        int c[4] = { 1, 2, 3, 4 };
-        EXPECT(WinSizeStorePut(L"notepad.exe", c), "Put notepad.exe");
+        /* 清空（文件变小）后再写回同样的正文，强制走一次真正的"读盘解析"。 */
+        EXPECT(WinSizeStoreClearAll(), "清空，制造一次真实的重新读取");
+        EXPECT(WriteRaw(text), "把落盘正文原样写回");
+        WinSizeStoreReloadIfChanged();
+
+        const WinSizeEntry* got = WinSizeStoreFind(L"CHROME.EXE");
+        EXPECT(got != NULL, "读回后大小写不敏感地找到 chrome.exe");
+        EXPECT(got && EntryEqual(&a, got), "读回的所有字段一致");
+
+        WinSizeEntry b = a;
+        b.wDip = 640; b.hDip = 480;
+        EXPECT(WinSizeStorePut(&b), "同名 Put（覆盖），savedAt 由 Put 刷新");
+        EXPECT(WinSizeStoreCount() == 1, "覆盖不增加条数");
+        got = WinSizeStoreFind(L"chrome.exe");
+        EXPECT(got && got->wDip == 640 && got->hDip == 480 && got->savedAt > 0,
+               "覆盖后尺寸已更新、保存时间已刷新");
+        EXPECT(ReadRaw(text, (int)sizeof(text)) &&
+               strstr(text, "chrome.exe = 8.3,4.2,640,480,175,1,") != NULL,
+               "覆盖后落盘仍是一行 9 字段");
+
+        WinSizeEntry c = a;
+        wcscpy_s(c.name, WINSIZE_NAME_MAX, L"notepad.exe");
+        EXPECT(WinSizeStorePut(&c), "Put notepad.exe");
         EXPECT(WinSizeStoreCount() == 2, "Count = 2");
 
         EXPECT(WinSizeStoreDeleteAt(0), "DeleteAt(0)");
@@ -200,87 +314,52 @@ int main(void) {
                "删除后 chrome 不在表里");
         EXPECT(WinSizeStoreFind(L"notepad.exe") != NULL, "另一条仍在");
 
+        WinSizeEntry bad = a;
+        bad.wDip = 0;
+        EXPECT(!WinSizeStoreReplaceAll(&bad, 1), "宽 DIP <= 0 的条目被拒绝");
+
         EXPECT(WinSizeStoreClearAll(), "ClearAll");
         EXPECT(WinSizeStoreCount() == 0, "清空后条数回到 0");
         EXPECT(ReadRaw(text, (int)sizeof(text)) &&
                strstr(text, "[WindowSize]") != NULL &&
-               strstr(text, "chrome.exe") == NULL,
-               "清空后文件只剩段头/注释");
-    }
-
-    printf("winsize_store: 文件读取的容错\n");
-    {
-        /* 小写段名 + CRLF + 空行 + 注释 + 三条坏行 + 另一个段 */
-        const char* body =
-            "; comment\r\n"
-            "\r\n"
-            "[windowsize]\r\n"
-            "  Chrome.EXE  = 8.3 , 4.2 , 8.3 , 11.1 , 1765432100\r\n"
-            "this is not a data line\r\n"
-            "broken = 1,2,3\r\n"
-            "big = 3000.0,1.0,1.0,1.0,1\r\n"
-            "[Other]\r\n"
-            "foo.exe = 1.0,1.0,1.0,1.0,1\r\n";
-        EXPECT(WriteRaw(body), "写一份带坏行/小写段名的原始文件");
-        WinSizeStoreReloadIfChanged();
-
-        EXPECT(WinSizeStoreCount() == 1, "只留下 1 条合法数据（坏行逐行跳过）");
-        const WinSizeEntry* e = WinSizeStoreFind(L"chrome.exe");
-        EXPECT(e && e->ratio[0] == 83 && e->ratio[3] == 111,
-               "小写段名 + 空格 + CRLF 都能读");
-        EXPECT(WinSizeStoreFind(L"foo.exe") == NULL,
-               "别的段里的行不会被读进来");
-    }
-
-    printf("winsize_store: 文件变了就重读\n");
-    {
-        const char* body =
-            "[WindowSize]\r\n"
-            "notepad.exe = 1.0,2.0,3.0,4.0,123\r\n";
-        EXPECT(WriteRaw(body), "外部改文件（模拟设置页保存）");
-        WinSizeStoreReloadIfChanged();
-        EXPECT(WinSizeStoreCount() == 1 &&
-               WinSizeStoreFind(L"notepad.exe") != NULL &&
-               WinSizeStoreFind(L"chrome.exe") == NULL,
-               "文件大小变了 -> 自动重读，旧条目消失");
-    }
-
-    printf("winsize_store: ReplaceAll 整体替换\n");
-    {
-        WinSizeEntry v[2];
-        memset(v, 0, sizeof(v));
-        wcscpy_s(v[0].name, WINSIZE_NAME_MAX, L"alpha.exe");
-        v[0].ratio[0] = 10; v[0].ratio[1] = 20;
-        v[0].ratio[2] = 30; v[0].ratio[3] = 40;
-        v[0].savedAt = 111;
-        wcscpy_s(v[1].name, WINSIZE_NAME_MAX, L"beta.exe");
-        v[1].ratio[0] = 50; v[1].ratio[1] = 60;
-        v[1].ratio[2] = 70; v[1].ratio[3] = 80;
-        v[1].savedAt = 222;
-
-        EXPECT(WinSizeStoreReplaceAll(v, 2), "ReplaceAll 写入两条");
-        EXPECT(WinSizeStoreCount() == 2, "替换后 Count = 2");
-        const WinSizeEntry* a = WinSizeStoreFind(L"ALPHA.EXE");
-        const WinSizeEntry* b = WinSizeStoreFind(L"beta.exe");
-        EXPECT(a && a->ratio[3] == 40 && a->savedAt == 111, "第一条内容正确");
-        EXPECT(b && b->ratio[0] == 50 && b->savedAt == 222, "第二条内容正确");
-
-        char text[4096];
-        EXPECT(ReadRaw(text, (int)sizeof(text)) &&
-               strstr(text, "alpha.exe = 1.0,2.0,3.0,4.0,111") != NULL &&
-               strstr(text, "beta.exe = 5.0,6.0,7.0,8.0,222") != NULL,
-               "文件里两条都在（一次写盘）");
-
-        EXPECT(WinSizeStoreReplaceAll(NULL, 0), "ReplaceAll(n=0) 等价于清空");
-        EXPECT(WinSizeStoreCount() == 0 && WinSizeStoreFind(L"alpha.exe") == NULL,
-               "清空后 Count = 0、Find 为空");
-        EXPECT(ReadRaw(text, (int)sizeof(text)) &&
-               strstr(text, "[WindowSize]") != NULL &&
-               strstr(text, "alpha.exe") == NULL,
-               "清空后文件只剩段头/注释");
+               strstr(text, "chrome.exe") == NULL &&
+               strstr(text, "notepad.exe") == NULL,
+               "清空后文件里没有条目、段头仍在");
     }
 
     EXPECT(WinSizeStoreClearAll(), "收尾清空");
+
+
+    printf("winsize_store: 只改尺寸（保持当前位置）\n");
+    {
+        RECT work = { 0, 0, 1920, 1080 };
+
+        /* ① 当前位置完全在工作区内、目标尺寸也放得下：位置一格都不动 */
+        RECT want = { 0, 0, 800, 600 };
+        RECT cur  = { 300, 200, 1100, 800 };
+        WinSizeKeepPosition(&want, &cur, &work);
+        EXPECT(want.left == 300 && want.top == 200 &&
+               want.right == 1100 && want.bottom == 800,
+               "位置不变：目标取当前左上角，尺寸保持不变");
+
+        /* ② 靠右下角、尺寸变大后溢出：只挪必要的量，右/下边贴上工作区边缘 */
+        RECT want2 = { 0, 0, 900, 700 };
+        RECT cur2  = { 1500, 900, 2400, 1600 };
+        WinSizeKeepPosition(&want2, &cur2, &work);
+        EXPECT(want2.right == work.right && want2.bottom == work.bottom,
+               "溢出时右/下边贴住工作区边缘");
+        EXPECT(want2.left == 1020 && want2.top == 380,
+               "只挪必要的量（不是重新居中：左 1020 / 上 380）");
+
+        /* ③ 当前左上角在工作区外（比如换了更小的屏）：拉回工作区左上角 */
+        RECT want3 = { 0, 0, 400, 300 };
+        RECT cur3  = { -500, -400, 100, 100 };
+        WinSizeKeepPosition(&want3, &cur3, &work);
+        EXPECT(want3.left == work.left && want3.top == work.top,
+               "当前在屏幕外时回到工作区左上角");
+        EXPECT(want3.right - want3.left == 400 && want3.bottom - want3.top == 300,
+               "尺寸仍然不变");
+    }
 
     TfFailList();
     printf("\n%s (%d failure%s)\n", fails ? "FAILED" : "PASSED",

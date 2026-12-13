@@ -29,6 +29,9 @@
 std::atomic<bool> g_recording{false};
 void CapLog(const char*, ...) {}
 
+/* 探针不链接 config.c：还原位置开关按默认值（打开）固定，与出厂配置一致。 */
+int CfgBool(int id) { (void)id; return 1; }
+
 static WCHAR g_lastTitle[128] = L"";
 static WCHAR g_lastBody[512] = L"";
 static BOOL  g_lastFail = FALSE;
@@ -146,19 +149,26 @@ int wmain(void) {
         TstSandboxClose();
         return 2;
     }
+    /* 目标窗与开发者正在用的程序可能叠在左上角：先把它带到前台，
+       否则 WindowFromPoint 会命中上面那层窗口（探针验的就不是目标了）。 */
+    TstBringFront(target);
     Sleep(300);
 
     POINT oldCur;
     GetCursorPos(&oldCur);
 
-    RECT wantVis, wantWork;
-    int ratio[4] = { 0 };
-    Check(WinSizePickCapture(target, ratio, &wantVis, &wantWork),
-          L"抓取目标窗口：视觉矩形 + 工作区 + 比例");
-    wprintf(L"    目标视觉矩形 [%ld,%ld..%ld,%ld] 工作区 [%ld,%ld..%ld,%ld] 比例 %d,%d,%d,%d\n",
+    RECT wantVis = { 0, 0, 0, 0 }, wantWork = { 0, 0, 0, 0 };
+    WinSizeEntry cap;
+    BOOL capFromNormal = FALSE;
+    memset(&cap, 0, sizeof(cap));
+    Check(WinSizePickCapture(target, &cap, &capFromNormal),
+          L"抓取目标窗口：视觉矩形 + 工作区 + DPI + DIP 尺寸");
+    Check(WinSizePickVisual(target, &wantVis) && WinSizePickWork(target, &wantWork),
+          L"再取一次视觉矩形与工作区（对照用）");
+    wprintf(L"    目标视觉矩形 [%ld,%ld..%ld,%ld] 工作区 [%ld,%ld..%ld,%ld] DIP %d×%d 还原态=%d\n",
             (long)wantVis.left, (long)wantVis.top, (long)wantVis.right, (long)wantVis.bottom,
             (long)wantWork.left, (long)wantWork.top, (long)wantWork.right, (long)wantWork.bottom,
-            ratio[0], ratio[1], ratio[2], ratio[3]);
+            cap.wDip, cap.hDip, (int)capFromNormal);
 
     /* 光标移到目标窗口中心（WindowFromPoint 要命中它） */
     POINT pt = { (wantVis.left + wantVis.right) / 2, (wantVis.top + wantVis.bottom) / 2 };
@@ -205,7 +215,60 @@ int wmain(void) {
 
     TstCheckAbort();
 
-    /* ③ 没存过：删掉记忆表再还原 */
+    /* ③ 写入一条 96 DPI 的 DIP 尺寸记录，还原后实际像素应 ≈ DIP × 当前屏 DPI / 96。
+         这条验的是"尺寸主口径是 DIP"：同一份记忆换到不同缩放的屏上，
+         物理像素按 DPI 换算（用 GetDpiForWindow 算期望）。 */
+    {
+        WCHAR exe[WINSIZE_NAME_MAX] = L"";
+        Check(WinSizePickExe(target, exe, WINSIZE_NAME_MAX), L"DIP 记录：拿到目标 exe 名");
+
+        WinSizeEntry d;
+        memset(&d, 0, sizeof(d));
+        wcsncpy_s(d.name, WINSIZE_NAME_MAX, exe, _TRUNCATE);
+        d.left = 100;              /* 10% */
+        d.top  = 100;
+        d.wDip = 300;
+        d.hDip = 200;
+        /* 快照字段：填上合理值即可（本节只验 DIP 主口径，不断言这些值）。 */
+        d.dpi = WinSizePickDpi(target);
+        d.maximized = 0;
+        GetClassNameW(target, d.cls, WINSIZE_CLASS_MAX);
+        {
+            RECT dw;
+            if (WinSizePickWork(target, &dw)) d.work = dw;
+        }
+        d.savedAt = WinSizeNowUnix();
+        Check(WinSizeStorePut(&d), L"DIP 记录：Put 一条 300×200 DIP");
+
+        /* 光标移到目标窗口中心，让 WindowFromPoint 命中它。 */
+        POINT dp = { (got.left + got.right) / 2, (got.top + got.bottom) / 2 };
+        SetCursorPos(dp.x, dp.y);
+        Sleep(200);
+        g_toasts = 0;
+        WinSizeRun(dp, FALSE);
+        Check(g_toasts == 1 && wcsstr(g_lastTitle, L"已还原窗口大小") != NULL,
+              L"DIP 记录：还原提示成功");
+        Sleep(200);
+
+        RECT dig;
+        WinSizePickVisual(target, &dig);
+        const int dpi = WinSizePickDpi(target);
+        const int expW = MulDiv(300, dpi, 96);
+        const int expH = MulDiv(200, dpi, 96);
+        const int gw = (int)(dig.right - dig.left);
+        const int gh = (int)(dig.bottom - dig.top);
+        wprintf(L"    当前 DPI=%d 期望 %d×%d 实际 %d×%d\n", dpi, expW, expH, gw, gh);
+        Check(abs(gw - expW) <= 3 && abs(gh - expH) <= 3,
+              L"DIP 记录：还原后像素 ≈ DIP × 当前屏 DPI / 96（容差 3px）");
+
+        /* 后面两条用例还要靠 pt 找到这个窗口：窗口已经被摆到 10% 处，更新中心点。 */
+        pt.x = (dig.left + dig.right) / 2;
+        pt.y = (dig.top + dig.bottom) / 2;
+    }
+
+    TstCheckAbort();
+
+    /* ④ 没存过：删掉记忆表再还原 */
     DeleteFileW(WinSizeStorePath());
     WinSizeStoreReloadIfChanged();
     g_toasts = 0;
@@ -213,7 +276,7 @@ int wmain(void) {
     Check(g_toasts == 1 && wcsncmp(g_lastTitle, L"该窗口未设置", 6) == 0,
           L"未保存过：提示「该窗口未设置」");
 
-    /* ④ 找不到窗口：指自己进程的窗口（TargetAt 明确排除本进程 —— 确定性最强，
+    /* ⑤ 找不到窗口：指自己进程的窗口（TargetAt 明确排除本进程 —— 确定性最强，
        不用赌"桌面角落刚好没有别的窗口"） */
     RECT sr;
     TstCornerRect(160, 120, 2, &sr);

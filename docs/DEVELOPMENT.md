@@ -109,7 +109,7 @@
 | `keymap.c` | **键位映射的查询与装配**。动作表本身**不在这个文件里**，而在 `keymap_table.h` —— 它是"某个键是什么意思"的唯一一份定义，键位图（`help/help.c`）也要用同一份，两边各自 include，谁都不抄第二份。本文件提供查询接口（`ActOfVk` / `ActOutVk` / `ActWordDir` / `ActHasFlag` / `ActName`）与模式表（修饰模式 ↔ 激活键集合，激活键取自 `cap.h` 的 `MODE_*_KEYS_DEFAULT`，编译期常量、不读配置）。hook.c / main.c 只做查询。**引擎从不判断按的是哪个键，只问"这个模式生效了吗"**，所以"把 `D` 删掉只留 `Alt`"只改一处常量。启动时由 `KeyMapInit()` 装配 |
 | `hook.c` | **底层输入钩子**。识别 C / 触发键 / 模式激活键，维护 `volatile` 状态与"事件时刻的修饰快照"，并**无条件跟踪真实 Shift**（横向滚动要用，且须放在"未按 C 就放行"之前）；屏蔽映射期间的无效按键；修饰键抬起使某模式失效时投 `WM_MODE_UP`。鼠标钩子只做一件事——按住 C 时把滚轮请求投递出去；**横向与持续滚动两路吞掉物理格**，只有放大档放行；回调在最热路径上，只允许几次比较 + `PostMessage` |
 | `main.c` | **消息窗口 + 消息循环**。和弦引擎（按下即开火 → 重复节奏 → 松手补齐）；路由：按词跳转动作用 `NavJump`，其余用 `SendActOnce`；滚轮 / 持续滚动 / 模式失效消息只做投递；托盘菜单（暂停 / 记录日志 / 取消全部置顶 / 设置 / 重启 / 程序文件夹 / 退出，「程序文件夹」与日志气泡点击、C+F4 走同一条 `FolderRevealPath` shell 链路）；`--restart` 等命令行开关；日志 `CapLog`、事件环形缓冲 `RecHistAdd` / 告警 `RecWarn`、钩子存活看门狗 `WatchTick`（三者见[映射"莫名失效"](#映射莫名失效从没有日志到当场留证)）；启动时调用 `NavBaseInfo()` 采集环境基线、`KeyMapInit()` 装配激活键 |
-| `settings/settings.c` | **独立的设置程序**（`CapsEnhanceSettings.exe`，单独 exe，但链接 `src/config.c`）。**表单式**界面：布尔项 = 勾选框、数值项 = 数字框、五份名单各是一个可增删的列表（行内还有"选取窗口"：取到的值先填进输入框，点"添加"才入名单）；保存 = `ConfigSet*` + `ConfigSaveFile`（增量写回，保留注释/未知段/BOM/行尾） + `CapsEnhance.exe --restart`。为什么独立：本体主线程是钩子宿主，不能同时拥有设置窗口。为什么不做成文本编辑器：值域与布尔语义在 ini 里只是注释，摊开原文编辑等于允许写出"解析得出但不合理"的值。高 DPI：Per-Monitor V2 + `WM_DPICHANGED` 重排。页签：表单分「常规」（配置项，按通用/按词跳转/滚动/输入法/**提示浮层**分段渲染半粗段头；提示浮层是超级复制与窗口大小**共用**的停留时长 / 位置 / 宽度 / 透明度 / 圆角 / 字体 / 字号）、「超级复制」（只剩预览截断与两项复制语义：最多行数 / 字数、标题行是否显示计数、复制时是否去尾部空白）、「窗口信息」（`C+F5` 弹窗的字体 / 字号，以及**常用字段编排**：有序列表 + 添加…/删除/上移/下移，写回 `InfoCommonFields`）、「窗口大小」（`WindowSizes.ini` 的查看 / 编辑 / 删除：搜索过滤、按保存时间倒序、四个百分比 + 主屏换算、从当前窗口重新抓取；控件不进 `kFields`，读写走 `WinSizeStore*`，保存时 `WinSizeStoreReplaceAll` 一次写盘）、「名单」（五份按程序/窗口生效的名单）五页（页签自绘为下划线式），页签只控显隐 —— 控件不分页，Load/Save 照旧按 id 找（常用字段那块不进 `kFields`/`kLists`，读写与脏判定都是手写的一段；右侧第五颗按钮「重置默认」把列表恢复成 `INFO_COMMON_DEFAULT`，先弹确认再重建（没有撤销，唯一后悔药是不保存））；滚动是**只挪一个承载窗**（`g_form`，全部表单控件都是它的子窗口）：滚轮只改目标偏移、帧由高精度计时器按刷新周期的一半出（240Hz → 2ms 一帧）、按时间做 ease-out 缓动，滚动路径里**没有重排**、也没有同步整帧重画 —— 上一版「逐控件重排 + `RDW_UPDATENOW`」已被整体回退（它让消息循环几十毫秒不回，系统就把后续滚轮回落给焦点窗口，表现为设置页背后的程序跟着滚） |
+| `settings/settings.c` | **独立的设置程序**（`CapsEnhanceSettings.exe`，单独 exe，但链接 `src/config.c`）。**表单式**界面：布尔项 = 勾选框、数值项 = 数字框、五份名单各是一个可增删的列表（行内还有"选取窗口"：取到的值先填进输入框，点"添加"才入名单）；保存 = `ConfigSet*` + `ConfigSaveFile`（增量写回，保留注释/未知段/BOM/行尾） + `CapsEnhance.exe --restart`。为什么独立：本体主线程是钩子宿主，不能同时拥有设置窗口。为什么不做成文本编辑器：值域与布尔语义在 ini 里只是注释，摊开原文编辑等于允许写出"解析得出但不合理"的值。高 DPI：Per-Monitor V2 + `WM_DPICHANGED` 重排。页签：表单分「常规」（配置项，按通用/按词跳转/滚动/输入法/**提示浮层**分段渲染半粗段头；提示浮层是超级复制与窗口大小**共用**的停留时长 / 位置 / 宽度 / 透明度 / 圆角 / 字体 / 字号）、「超级复制」（只剩预览截断与两项复制语义：最多行数 / 字数、标题行是否显示计数、复制时是否去尾部空白）、「窗口信息」（`C+F5` 弹窗的字体 / 字号，以及**常用字段编排**：有序列表 + 添加…/删除/上移/下移，写回 `InfoCommonFields`）、「窗口大小」（`WindowSizes.ini` 的查看 / 编辑 / 删除：搜索过滤、按保存时间倒序、6 列列表（程序名 / 左% / 上% / 宽×高(DIP) / 实际大小 / 保存时间）、顶部「还原窗口位置」开关、左/上百分比 + 宽/高 DIP 输入框、按本机 DPI 的参照预览与换算、从当前窗口重新抓取；控件不进 `kFields`，读写走 `WinSizeStore*`，保存时 `WinSizeStoreReplaceAll` 一次写盘）、「名单」（五份按程序/窗口生效的名单）五页（页签自绘为下划线式），页签只控显隐 —— 控件不分页，Load/Save 照旧按 id 找（常用字段那块不进 `kFields`/`kLists`，读写与脏判定都是手写的一段；右侧第五颗按钮「重置默认」把列表恢复成 `INFO_COMMON_DEFAULT`，先弹确认再重建（没有撤销，唯一后悔药是不保存））；滚动是**只挪一个承载窗**（`g_form`，全部表单控件都是它的子窗口）：滚轮只改目标偏移、帧由高精度计时器按刷新周期的一半出（240Hz → 2ms 一帧）、按时间做 ease-out 缓动，滚动路径里**没有重排**、也没有同步整帧重画 —— 上一版「逐控件重排 + `RDW_UPDATENOW`」已被整体回退（它让消息循环几十毫秒不回，系统就把后续滚轮回落给焦点窗口，表现为设置页背后的程序跟着滚） |
 | `nav.c` | **按词跳转核心**。多通道读取文本与光标（Edit / Scintilla / UIA / IA2 / WPS）、直接置光标、诊断 `NavProbe` / `NavBaseInfo`；词边界算法已挪到 `nav_word.c`。只把 WPS 当成"又一条通道"（一行分派），WPS 细节不在这个文件里 |
 | `nav_word.c` | **词边界算法**（`nav.c` 里唯一不碰 HWND / COM / 线程预算的部分）。字符分类（反向判定）、代理对处理、`WordJumpTarget`（往某方向跳一次的落点 + 步数）、`ComputeSteps`。单独成文件是为了让它能脱离一堆 COM 前置知识被读懂与测试 —— `test/test_nav.c` 直接对着 `ComputeSteps` 断言。跳转语义见下文[按词跳转](#按词跳转wordjump实现) |
 | `autodisp.c` | **通用**的 COM 自动化按名调用（`GetIDsOfNames` + `Invoke`：参数逆序、`PROPERTYPUT` 的命名参数、`EXCEPINFO` 里三个 BSTR 必须释放）。不认识任何具体程序；Word / WPS / Excel 这类对象模型都能用 |
@@ -119,9 +119,9 @@
 | `act.c` | **执行线程**。串行执行会阻塞的发送动作；滚轮注入与持续滚动各有一条独立通道；持续滚动的状态机在锁内维护、由工作线程按拍输出。临界区 / 事件 / 线程 / 停止位来自 `lane.c`（`s_evIdle` 是本条车道独有的第二只事件） |
 | `lane.c` | **工作车道底座**。把"临界区 + 自动复位事件 + 线程句柄 + 停止标志 + 带超时的 join + 起不来的回滚"这套骨架收在一处 —— 它原先在 `act.c`（三条）、`drag.c`、`ime.c` 里**逐行重复了五遍**。其中最危险的一条判断（join 超时之后**绝不能**拆掉线程仍在使用的锁与事件）现在只写一遍：超时即把车道标成 `zombie` 并拒绝重起。不变量见 `lane.h` 顶部 |
 | `winmove.c` | **把焦点窗口挪到光标处**（`C+Q`）。落点计算是纯函数（单测覆盖多显示器几何）；执行部分只碰窗口几何：前台窗口 → `GA_ROOT` 顶层 → **全屏窗口直接拒**（`WinIsFullscreen`）→ **最大化且光标同屏则整个不动作**（结果不会变，做了只会闪）→ 还原（最小化/最大化）→ `MonitorFromPoint(DEFAULTTONEAREST)` + `MONITORINFO.rcWork` 钳制 → `SetWindowPos`。不认识键位（触发键在 `keymap.c`、分派在 `act.c`）。另：`WinIsFullscreen` 与 `WinIsShellClass` 是本模块对外提供的**共用判定**，`drag.c` 也用 |
-| `winsize.c` | **窗口大小记忆的动作执行**（`Caps+D` 还原 / `Caps+Alt+D` 保存）。找目标窗口 / 量视觉边界 / 取工作区都调 `winsize_pick.c`（设置页复用同一份）；写回时把 `delta = 视觉 - 窗口` 补回去；还原先 `SW_RESTORE`，夹进 `rcWork` 后 `SetWindowPos(SWP_NOZORDER|SWP_NOACTIVATE)`，回读校验最多 3 次。只在 `act.c` 的执行线程上跑。见[窗口大小记忆](#窗口大小记忆winsizec--winsize_storec) |
-| `winsize_pick.c` | **抓取一个窗口的当前比例（共享）**。`WinSizePickTarget`（光标下的可用顶层窗口：排除本进程 / 壳窗口 / 不可见 / 最小化）、`WinSizePickExe`（进程 exe 名）、`WinSizePickCapture`（DWM 视觉矩形 + 工作区 + 千分比一次拿全）。只依赖 Win32 + `winsize_store.h`，主程序与 `settings.exe` 各链一份 —— 否则设置页的「从当前窗口重新抓取」只能抄第二份规则 |
-| `winsize_store.c` | **窗口大小记忆的纯模型 + 纯存储**。只依赖 Win32 文件 API 与 `RECT`（不碰 toast / 窗口 / `cap.h` 全局状态），所以主程序与设置程序共用同一份规则，单测也直接 include 它。比例用整数千分比 + `MulDiv`；行解析/格式化只有这一份实现；`WindowSizes.ini` 原子写（`.tmp` + `MoveFileExW`）、读时容忍 BOM/CRLF/大小写段名、坏行逐行跳过、1MB 上限。见[窗口大小记忆](#窗口大小记忆winsizec--winsize_storec) |
+| `winsize.c` | **窗口大小记忆的动作执行**（`Caps+D` 还原 / `Caps+Alt+D` 保存）。找目标窗口 / 量视觉边界 / 取工作区 / 抓整条 entry 都调 `winsize_pick.c`（设置页复用同一份）；保存写 DIP 尺寸 + 位置比例，还原按当前工作区与 DPI 用 `WinSizeToRect` 算目标，写回时把 `delta = 视觉 - 窗口` 补回去；先 `SW_RESTORE`，`SetWindowPos(SWP_NOZORDER|SWP_NOACTIVATE)`，回读校验最多 3 次。只在 `act.c` 的执行线程上跑。见[窗口大小记忆](#窗口大小记忆winsizec--winsize_storec) |
+| `winsize_pick.c` | **抓取一个窗口的当前状态（共享）**。`WinSizePickTarget`（光标下的可用顶层窗口：排除本进程 / 壳窗口 / 不可见 / 最小化）、`WinSizePickExe`（进程 exe 名）、`WinSizePickCapture`（填完整一条 `WinSizeEntry`：name / left / top / wDip / hDip + 快照 dpi / maximized / cls / work；最大化与最小化按 `rcNormalPosition` 反推还原态，并通过 `fromNormal` 告诉调用方"这次是按还原态抓的"；不采窗口标题）、`WinSizePickVisual/Work/Dpi`（还原时逐步取当前值）。只依赖 Win32 + `winsize_store.h`，主程序与 `settings.exe` 各链一份 —— 否则设置页的「从当前窗口重新抓取」只能抄第二份规则 |
+| `winsize_store.c` | **窗口大小记忆的纯模型 + 纯存储**。只依赖 Win32 文件 API 与 `RECT`（不碰 toast / 窗口 / `cap.h` 全局状态），所以主程序与设置程序共用同一份规则，单测也直接 include 它。尺寸主口径是 **DIP**（`MulDiv(dip, dpi, 96)`），位置是视觉左上角的工作区千分比；`WinSizeToRect` 负责尺寸 95% 上限 / 100 DIP 下限 / 整窗夹进工作区。`WindowSizes.ini` 是"一段 + 一行一条 9 字段"（比例 / DIP / DPI / 最大化 / 类名 / 工作区 / Unix 秒，快照字段不参与还原），原子写（`.tmp` + `MoveFileExW`）、读时容忍 BOM/CRLF/LF/小写段名/空行与注释、坏行逐条跳过、多于 9 字段忽略、`[WindowSize]` 之外的段忽略、1MB 上限。字段顺序的唯一事实来源是 `ParseEntryLine` / `FormatEntryLine`。见[窗口大小记忆](#窗口大小记忆winsizec--winsize_storec) |
 | `drag.c` | **Caps+左键拖动窗口**。判定在鼠标钩子（按下那一刻决定吞不吞），执行在专用线程（"最新点 wins"，钩子每帧只写一次状态 + SetEvent）；含最大化异步还原、全屏（判据取自 `winmove.c` 的 `WinIsFullscreen`）/最小化/桌面/任务栏/黑名单的接管判定 |
 | `ime.c` | **单键强制切换输入法**。判定在键盘钩子（"单击"），执行在专用线程（跨进程 IME 消息 + 键盘布局切换）；单槽 latest-wins，见[单键切换输入法](#单键切换输入法imec) |
 | `folder.c` | **打开焦点程序所在文件夹**（`C+F4`），以及**打开日志文件所在位置**（日志结束气泡被点击时，走 `FolderRevealPath`）。走标准 shell 接口（`SHParseDisplayName` → `SHOpenFolderAndSelectItems`，**不拼 `explorer.exe` 命令行**）；目标窗口由 `ActJob.hwnd` 在开火那一刻快照；执行在自己的**一次性线程**上（MTA + `CoInitializeEx`），不占 `act.c` 的动作队列；UWP 走"宿主 `ApplicationFrameHost` → 子窗口 `Windows.UI.Core.CoreWindow` → 真实进程"；失败原因经 `WM_FOLDER_OPEN` 回主线程弹气泡。两个入口共用同一个 `FolderJob` 与线程过程 |
@@ -413,33 +413,54 @@ WPS 置位的回读校验返回**三态**：
 
 ## 窗口大小记忆（`winsize.c` / `winsize_store.c`）
 
-一句话：`Caps+Alt+D` 保存光标所指窗口的大小，`Caps+D` 还原；大小以**目标显示器
-工作区（`rcWork`）的比例**存储，所以换屏 / 换分辨率后窗口占比与四周间隙等比缩放。
+一句话：`Caps+Alt+D` 保存光标所指窗口的大小，`Caps+D` 还原；尺寸以 **DIP（96 DPI
+逻辑像素）** 存储、位置以**目标显示器工作区（`rcWork`）的百分比**存储，所以换屏 /
+换分辨率后物理观感接近、四周间隙等比缩放。
 
 几个决定与其理由：
 
-- **为什么相对 `rcWork`，而不是绝对像素**：绝对坐标只在同一块屏、同一分辨率下
-  成立；用户换到 4K 或第二块屏时，1200×800 可能只占一小块。存"左/上/右/下四条
-  边距各占工作区宽/高的千分比"，再按当前 `rcWork` 反算，窗口占屏比例与四周间隙
-  都会跟着缩放。用 `rcWork` 而不是 `rcMonitor`：任务栏那一侧的收缩也算进来，
-  还原后不会被压到托盘下面。
+- **为什么尺寸用 DIP、位置用比例**：只存像素时，同一份记忆在 13" 笔记本与 27" 4K
+  上物理尺寸差很多（小屏正好、大屏过大）；只存工作区比例时，窗口占屏比例一致但
+  物理尺寸仍随屏大小漂。DIP 是 Windows 缩放倍率的基准，还原时按目标窗口所在屏的
+  `dpi` 做 `MulDiv(dip, dpi, 96)`，跨设备观感接近一致。位置仍用工作区千分比：
+  换分辨率后四周间隙跟着缩放，不会贴边或跑到屏外。用 `rcWork` 而不是 `rcMonitor`：
+  任务栏那一侧的收缩也算进来，还原后不会被压到托盘下面。
+- **尺寸夹紧**：还原时上限 = 工作区 95%，下限 = **100 DIP**（不是工作区百分比 ——
+  否则计算器这种本来就小的窗口会被强行撑大）；位置算完再整窗夹回工作区，
+- **还原位置可关**：全局开关 `WindowRestorePos`（默认 1，设置页「窗口大小」页顶部）。
+  关掉后 `WinSizeToRect` 算出的位置不采用，改走纯函数 `WinSizeKeepPosition`：
+  尺寸用目标值、位置用窗口当前的视觉左上角，只有超出工作区时才把必要的量挪回来。
+  这样"只改尺寸"不会把窗口从用户放的位置拽走，也不会让变大后的窗口跑出屏幕。
+  保证整窗可见。纯函数 `WinSizeToRect` / `WinSizeFromRect` 单测直接覆盖。
+- **文件格式**：exe 同目录的 `WindowSizes.ini`，**一段 + 一行一条**：
+  `[WindowSize]` 下每行
+  `程序名 = 左%, 上%, 宽DIP, 高DIP, DPI, 最大化, 类名, 工作区l:t:r:b, 保存时间`。
+  名字（等号左边）与右边前四个值（左% / 上% / 宽 DIP / 高 DIP）是还原口径；
+  其余五个是保存时的现场快照 —— **快照字段目前不参与还原**：DPI 是该窗口所在屏，最大化是 0/1，类名来自
+  `GetClassNameW`，工作区是该屏
+  `rcWork` 的 `左:上:右:下`，最后是 Unix 秒。
+  物理像素能由 DIP×DPI/96 算出来不存，窗口标题也不存。字段顺序固定，以后加维度只在行尾追加；读侧取前 9 个、
+  多余的忽略。少于 9 字段或任一必填非法（比例超 ±2000%、宽/高 ≤ 0、最大化非
+  0/1、工作区不是四段等）的行逐条跳过。段名与程序名大小写不敏感，
+  `[WindowSize]` 之外的段忽略。旧的"一个程序一节 + Key=Value"与 5 字段单行
+  格式**不做兼容**（整段读不到就是空表）。
 - **为什么量 DWM 视觉边界、写窗口边界**：用户看到的窗口外沿包含 DWM 的阴影与
   圆角（`DWMWA_EXTENDED_FRAME_BOUNDS`），而 `SetWindowPos` 认的是 `GetWindowRect`
-  的窗口矩形。两者差一个 `delta = 视觉 - 窗口`。保存时按视觉矩形算比例；还原时
-  把**当前实测的** `delta` 加回去再 `SetWindowPos` —— 不补这一下，每还原一次边框
-  就被重复扣掉一圈，窗口越还原越小（AltSnap 的同一做法）。DWM 查询失败时回退
-  `GetWindowRect`，宁可少那圈阴影也不能整个动作失败。
+  的窗口矩形。两者差一个 `delta = 视觉 - 窗口`。保存时按视觉矩形算 DIP / 位置；
+  还原时把**当前实测的** `delta` 加回去再 `SetWindowPos` —— 不补这一下，每还原
+  一次边框就被重复扣掉一圈，窗口越还原越小（AltSnap 的同一做法）。DWM 查询失败
+  时回退 `GetWindowRect`，宁可少那圈阴影也不能整个动作失败。
 - **为什么独立文件 `WindowSizes.ini`**：主配置 `CapsEnhance.ini` 由 `config.c`
   增量读写、保留注释与未知段；把"不限条数、随时增删"的记忆表塞进去会把它变成
   两种格式的混合体，还会让设置页的配置写回与记忆写回互相踩。独立文件也让
   "记忆表超过 1MB 视为损坏"这条上限有明确的边界。
 - **为什么拆三层（`winsize_store.c` 纯模型 / `winsize_pick.c` 抓取 /
   `winsize.c` 动作）**：`settings.exe` 拿不到主程序的 toast 与动作状态，但
-  「窗口大小」页要读写同一张表、还要"从当前窗口重新抓取"—— 所以比例换算、
-  行解析/格式化、表增删改查在 store 层（单测直接 include 它），"光标下哪个
-  窗口可用 / 视觉矩形 / 工作区"在 pick 层（只依赖 Win32 + store，两边各链一份），
-  动作层只负责 SetWindowPos、弹提示、写日志。设置页的列表 / 校验 / 一次写盘
-  （`WinSizeStoreReplaceAll`）用的都是同一套规则。
+  「窗口大小」页要读写同一张表、还要"从当前窗口重新抓取"—— 所以 DIP / 位置
+  换算、节解析、表增删改查在 store 层（单测直接 include 它），"光标下哪个
+  窗口可用 / 视觉矩形 / 工作区 / 最大化按还原态尺寸"在 pick 层（只依赖
+  Win32 + store，两边各链一份），动作层只负责 SetWindowPos、弹提示、写日志。
+  设置页的列表 / 校验 / 一次写盘（`WinSizeStoreReplaceAll`）用的都是同一套规则。
 - **设置页与主程序写同一份文件的竞争**：两边都是"读-改-原子替换"，没有锁；
   设置页开着时主程序按一次热键，保存的是主程序内存里的整张表（包含它启动时
   读到的旧值），设置页之后再保存会覆盖回去。约定是"不要同时改"——设置页
@@ -452,12 +473,13 @@ WPS 置位的回读校验返回**三态**：
   对方认了。还原后回读视觉矩形，四条边都落在 `2px × DPI 缩放` 容差内才算成功；
   不一致就重试，最多 3 次。仍不一致说明对方程序自己改了尺寸（或有吸附行为），
   弹「调整失败」并给出实际/目标尺寸 —— 不静默失败。
-- **最大化 / 最小化**：保存时用 `GetWindowPlacement().rcNormalPosition` 当窗口
-  矩形，再配合当前 `delta` 反推视觉矩形（提示里注明"按还原态尺寸保存"）；还原
-  时先 `ShowWindow(SW_RESTORE)`，等一小会儿再取工作区、按比例摆放。
+- **最大化 / 最小化**：抓取时在 `winsize_pick.c` 里用
+  `GetWindowPlacement().rcNormalPosition` 当窗口矩形，再配合当前 `delta` 反推
+  视觉矩形（提示里注明"按还原态尺寸保存"）；还原时先 `ShowWindow(SW_RESTORE)`，
+  等一小会儿再取工作区与 DPI、按 DIP 摆放。设置页抓取走同一个函数，口径不会分叉。
 - **写入是原子的**：先写 `WindowSizes.ini.tmp`，再
   `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)`。中途掉电/崩溃不会留下半张表。
-  读侧容忍 UTF-8 BOM、CRLF/LF、大小写段名、空行与 `;` 注释；非法行逐行跳过，
+  读侧容忍 UTF-8 BOM、CRLF/LF、小写段名、空行与 `;` 注释；坏行逐条跳过，
   不因为一条坏数据丢掉整张表。
 
 ---
