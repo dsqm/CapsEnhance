@@ -5,25 +5,15 @@ HHOOK g_hook = NULL;
 GlobalState g_state;
 
 /* 「最近一次看到输入」的时刻（GetTickCount64），**键盘与鼠标分开记**。
-   用途只有一个：让 main.c 的看门狗拿它跟系统级的 **GetLastInputInfo** 比 ——
-   系统说刚有输入、我们却什么都没看到，就说明输入从我们旁边过去了（钩子已被
-   系统静默摘除，或被 UIPI 挡在提权窗口之外）。那正是"莫名其妙映射失效"的
-   第一现场，而这两种情况本程序原先**完全无从得知**（没有异常、没有日志）。
+   用途：记录模式的开场快照写一行"钩子到底有没有在收" —— 键盘事件数一直是 0
+   就说明按键根本没进来（钩子没装上 / 被摘除 / 被 UIPI 滤掉），此时"Caps 没
+   反应"与"映射失效"是同一件事。
 
    为什么必须有"键盘 / 鼠标"两份：只记一份合并时间的话，鼠标一动就把时间刷新了，
    于是"键盘钩子瞎了"永远看不出来 —— 而那恰恰是最常见的失效（映射就是键盘）。
    两个钩子是两次独立的 SetWindowsHookEx，可以一个被摘、另一个还活着。
 
-   事件计数（`s_keyEvents` / `s_mouseEvents`）是第二道证据：某段时间里系统说有
-   输入、而"键盘钩子事件数"一直不涨，就说明按键根本没进来，比看时间更硬。
-
-   口径必须与 GetLastInputInfo 一致，所以：
-     · **注入的**、以及我们会提前放行的输入也照记（GetLastInputInfo 同样算它们）；
-     · 鼠标的每一次移动也记（GetLastInputInfo 把移动算作输入）。为此这里只用
-       GetTickCount64 —— 它读的是 KUSER_SHARED_DATA，不是系统调用，和本文件
-       反复强调的"鼠标热路径上不要做系统查询"（见 LowLevelMouseProc 的说明）
-       并不冲突。
-   读写都在主线程（钩子回调与看门狗定时器同在主线程），所以不需要 atomic。 */
+   读写都在主线程（钩子回调与定时器同在主线程），所以不需要 atomic。 */
 static ULONGLONG s_lastKeyTick   = 0;
 static ULONGLONG s_lastMouseTick = 0;
 static LONGLONG  s_keyEvents     = 0;
@@ -92,6 +82,10 @@ static volatile DWORD s_shiftMask = 0;   /* bit0=左 Shift, bit1=右 Shift */
          这正是"重启能清掉别的程序留下的卡键"的实现点）。
    钩子见到的真实 down 会把 2 升级成 1（用户又按了一次，转正）。 */
 static volatile BYTE g_phys[256];
+/* 该键这一次按下是哪一刻（GetTickCount64；0 = 没按着）。
+   只给日志用：挡住 Caps 的那个键按了多久，是"人手按着"与"幽灵卡键"最直观的
+   区别 —— 日志里出现"按于 900 秒前"就基本可以断定是后者。 */
+static ULONGLONG s_physTick[256];
 BOOL PhysKeyDown(int vk) {
     if (vk < 0 || vk > 255) return FALSE;
     return g_phys[vk] != 0;
@@ -167,7 +161,7 @@ static void HyperReleaseAll(void) {
    down 时决定一次，up 沿用 —— 与 g_cMod 一样是"一次会话一份决定"。 */
 static volatile BOOL g_capsSkip = FALSE;
 
-/* ---------- "本会话内被吞过 down"的按键记账（Alt 卡键的根因） ----------
+/* ---------- "这一次按下被我们吞掉"的记账（卡键的根因） ----------
    一个键的 keydown 与 keyup 必须**同进同出**：要么都放行、要么都吞掉。
    一吞一放会让系统侧状态错位，而危险方向是"down 放行、up 被吞" ——
    系统此后一直认为该键按着，用户看到的就是"卡键"。
@@ -179,15 +173,19 @@ static volatile BOOL g_capsSkip = FALSE;
    反过来的顺序（down 吞、up 放行）不会卡键，但会把一个孤立的 keyup 漏给
    目标程序 —— "C 按住期间的键不外泄"这个承诺就破了。
 
-   规则：**up 沿用 down 的决定**。down 被吞的键登记在此表，其 up 无论此刻
-   Caps 是否还按着，都照吞（并出表）。于是不论松手顺序如何，两侧永远配对。
+   规则：**up 沿用这一次 down 的决定**。记账按 VK 一位、每次物理按下先清零，
+   down 被吞才置位，抬起只在这一位置位时吞。
 
-   表容量 32：登记的是"被我们吞过 down"的键，上界是 8 个修饰键 + 13 个触发键
-   + 1 个探测键（末尾兜底只登记修饰键，普通字母键量大且其孤立 up 无害，
-   不占表）。只在钩子线程访问，无需加锁。 */
-#define SWALLOW_MAX 32
-static volatile int g_swallowVk[SWALLOW_MAX];
-static volatile int g_swallowN = 0;
+   ★ 为什么必须是"这一次按下"而不是一张跨按下的表：漏收一次抬起（主线程停顿
+   期间系统跳过钩子、锁屏、虚拟机抓走键盘）会让跨按下的记录**永久留着**。之后
+   用户真的按一下那个键（down 放行），它的 up 却撞上那条残留记录被吞掉 ——
+   系统侧从此认为该键一直按着。再往后每次按 Caps 都被
+   ChordKeyHeldBeforeCaps 判成"已有映射相关键按住"而整段放行，映射就此失效，
+   而且没有任何钩子路径能清（重启或外部清卡键工具才修得回来）。
+   单字节标记下，那条残留会被下一次按下自动冲掉。
+
+   只在钩子线程访问，无需加锁。 */
+static BYTE s_swallowed[256];
 
 static BOOL IsModifierVk(int vk) {
     switch (vk) {
@@ -200,20 +198,16 @@ static BOOL IsModifierVk(int vk) {
         return FALSE;
     }
 }
-/* down 被吞 -> 登记，等它的 up 来配对 */
+/* down 被吞 -> 置位，等它的 up 来配对 */
 static void SwallowNote(int vk) {
-    for (int i = 0; i < g_swallowN; i++) if (g_swallowVk[i] == vk) return;
-    if (g_swallowN < SWALLOW_MAX) g_swallowVk[g_swallowN++] = vk;
+    if (vk >= 0 && vk < 256) s_swallowed[vk] = 1;
 }
-/* up 来了 -> 若 down 被我们吞过，返回 TRUE（这次 up 也必须吞）并出表 */
+/* up 来了 -> 只有**这一次按下**的 down 被我们吞过才吞；否则交回系统。
+   交回系统是这套记账的要点：down 放行过、up 却吞掉，就是上面说的卡键。 */
 static BOOL SwallowTake(int vk) {
-    for (int i = 0; i < g_swallowN; i++) {
-        if (g_swallowVk[i] != vk) continue;
-        for (int j = i; j + 1 < g_swallowN; j++) g_swallowVk[j] = g_swallowVk[j + 1];
-        g_swallowN--;
-        return TRUE;
-    }
-    return FALSE;
+    if (vk < 0 || vk > 255 || !s_swallowed[vk]) return FALSE;
+    s_swallowed[vk] = 0;
+    return TRUE;
 }
 
 /* "放行"的统一出口：若这个键的 down 曾被我们吞掉，那这次 up 也必须吞。
@@ -222,6 +216,11 @@ static BOOL SwallowTake(int vk) {
    短点不开火、长按停不下来）。内部处理与"是否放行给系统"是两件事。 */
 #define PASS_OR_SWALLOW(vk, down) \
     (((!(down)) && SwallowTake(vk)) ? 1 : CallNextHookEx(g_hook, nCode, wParam, lParam))
+
+/* 早退分支里"吞 up / 放 up"的统一出口（内部处理已经做完，只剩这一个决定）：
+   同样只认这一次按下的记账，没有登记的 up 一律交回系统。 */
+#define SWALLOW_UP_OR_PASS(vk) \
+    (SwallowTake(vk) ? 1 : CallNextHookEx(g_hook, nCode, wParam, lParam))
 
 /* ---------- 自动屏蔽：[AutoDisable] 名单里的程序在前台时整段不介入 ----------
    "不介入"的含义与"暂停映射"一样彻底：CapsLock 恢复正常功能、C+任意键照常
@@ -272,6 +271,12 @@ static BOOL AutoDisableHit(void) {
         都会被跳过（表现为 Caps 突然完全失效、CapsLock 也不切换），所以顺手
         清掉物理位。
 
+   ★ 只认 g_phys==1（钩子**亲见**的按下）。==2 是启动/暂停复位时按"系统此时
+   认为按着"播种进来的（PhysSeedFromLogical）：它分不清"用户正按着"与"系统侧
+   早有一个卡住的键"，而后者一旦被当成"反着按"就会**永久**挡住 Caps —— 播种态
+   出现的时机（锁屏解锁、暂停恢复）恰恰是外部卡键最多的时候。吞放配对已经不
+   依赖它维持对称（见 s_swallowed 的说明），所以这里让它不参与判定。
+
    SysKeyHeld 走一层可替换的函数指针：单元测试是**直接调用**这个钩子过程的，
    系统并不知道那些伪造事件，所以测试会把它替换成自己的状态表，从而能真实
    地验证"反着按不介入"与"吞放必须成对"这两条。 */
@@ -281,18 +286,22 @@ static BOOL SysKeyHeld(int vk) {
     return (GetAsyncKeyState(vk) & 0x8000) != 0;
 }
 
-static BOOL ChordKeyHeldBeforeCaps(void) {
+static BOOL ChordKeyHeldBeforeCaps(int* whoVk) {
+    if (whoVk) *whoVk = -1;
     for (int vk = 1; vk < 256; vk++) {
         if (vk == CLI_CAPS || !g_phys[vk]) continue;
         if (!SysKeyHeld(vk)) { g_phys[vk] = 0; continue; }
+        if (g_phys[vk] != 1) continue;        /* 播种态：没亲见过按下，不算 */
         if (IsModifierVk(vk) || ActOfVk(vk) != ACT_NONE ||
-            ModeFindByVk(vk) >= 0 || vk == PROBE_KEY)
+            ModeFindByVk(vk) >= 0 || vk == PROBE_KEY) {
+            if (whoVk) *whoVk = vk;
             return TRUE;
+        }
     }
     return FALSE;
 }
 
-/* Caps+左键拖动：**down 被吞过，up 就必须吞** —— 与键盘那套 g_swallowVk 是
+/* Caps+左键拖动：**down 被吞过，up 就必须吞** —— 与键盘那套 s_swallowed 是
    同一条"吞放配对"规矩（只吞 down 会让目标程序认为按键一直按着）。
    Caps 中途松开（拖拽提前结束）时这个标志**不清**：那次 up 仍要吞 —— 只吞
    down 不吞 up 会把"一直按着"的左键留给目标程序（与键盘那套 SwallowNote
@@ -310,7 +319,7 @@ void ModHoldReset(void) {
     g_downMask = 0;
     g_probeArmed = FALSE;
     g_capsSkip = FALSE;
-    g_swallowN = 0;
+    memset(s_swallowed, 0, sizeof(s_swallowed));
     s_capsUsed = FALSE;
     s_shiftArmed = FALSE;
     ModeResetAll();
@@ -327,7 +336,8 @@ void ModHoldReset(void) {
        早退了（见本文件 paused 分支），所以"暂停时按住、恢复以后才松"的
        Alt/Ctrl/Shift 从没进过这张表。恢复后按下 Caps 时 ChordKeyHeldBeforeCaps
        查表认定"没有键先按过"→ 开始介入 → 那一下抬起被无条件吞掉，目标程序
-       从此认为该修饰键一直按着 —— 正是 g_swallowVk 那套配对规矩要防的事故。 */
+       从此认为该修饰键一直按着 —— 正是 s_swallowed 那套配对规矩要防的事故。
+       播种态（2）只用来维持这条对称性，不参与"反着按"判定（见该函数）。 */
     PhysSeedFromLogical();
 }
 
@@ -378,23 +388,21 @@ static BOOL IsInjected(const KBDLLHOOKSTRUCT *p) {
 /* 底层键盘钩子过程 */
 LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION) {
-        s_lastKeyTick = GetTickCount64();      /* 看门狗判存活用，必须在任何早退之前 */
+        s_lastKeyTick = GetTickCount64();      /* 开场快照/诊断用，必须在任何早退之前 */
         s_keyEvents++;
         KBDLLHOOKSTRUCT *p = (KBDLLHOOKSTRUCT*)lParam;
         BOOL down = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
         int  vk   = (int)p->vkCode;
+        /* 虚拟键码是单字节，理论上必在 1..255；但下面所有表（g_phys /
+           s_swallowed / s_hyperSent）都按 vk 索引，越界就是未定义行为。
+           一行界外放行，换掉这一类隐患。 */
+        if (vk < 0 || vk > 255) return CallNextHookEx(g_hook, nCode, wParam, lParam);
         if (!IsInjected(p)) {                  /* 物理按键单算一份，见 s_keyPhysEvents */
             s_keyPhysEvents++;
             s_lastPhysKeyTick = s_lastKeyTick;
             if (down && vk == CLI_CAPS) s_lastPhysCapsDown = s_lastKeyTick;
         }
-        if (IsInjected(p)) {
-            /* 注入的 CapsLock（Caps+Tab 这个动作注入的就是它）同样会让系统里的
-               CapsLock 切换一次：记一笔"这次是放行的"，看门狗那条"CapsLock 自切"
-               的判据才不会把这一下当成失效告警（见 main.c 的 CapsPassedNow）。 */
-            if (down && vk == CLI_CAPS) CapsPassedNow();
-            return CallNextHookEx(g_hook, nCode, wParam, lParam);
-        }
+        if (IsInjected(p)) return CallNextHookEx(g_hook, nCode, wParam, lParam);
 
         /* ---- "按任意键打断持续滚动"（2026-09-11 第二版） ----
            松手不再终止（滚起来就能松手读），所以终止条件改由"用户产生新输入"
@@ -422,15 +430,18 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
                路径原先一行日志都没有 —— 事后翻日志只能看到"什么都没有"。
                只在记录模式下写，且只认按下沿（Caps 不自动重复）。 */
             if (down && vk == CLI_CAPS) {
-                CapsPassedNow();    /* 放行了：系统里的 CapsLock 会正常切换一次 */
                 if (g_recording.load())
-                    CapLog("  Caps 按下：当前是「暂停映射」状态，不介入（托盘菜单可恢复）");
+                    CapLog("  Caps 不介入：暂停中");
             }
             return CallNextHookEx(g_hook, nCode, wParam, lParam);
         }
 
-        /* 物理状态：注入的键在上面已放行，这里记录的都是真实按键 */
-        if (vk >= 0 && vk < 256) g_phys[vk] = (BYTE)(down ? 1 : 0);
+        /* 物理状态：注入的键在上面已放行，这里记录的都是真实按键。
+           同时把"这一次按下"的吞/放记账清零：新的按下就是一个新的决定，
+           上一次留下的位（哪怕它的抬起被漏收了）不许影响这一次。 */
+        g_phys[vk] = (BYTE)(down ? 1 : 0);
+        s_physTick[vk] = down ? s_lastKeyTick : 0;
+        if (down) s_swallowed[vk] = 0;
 
         /* ---- 真实 Shift 跟踪（无条件，未按 C 时也要跟） ----
            只在按下/抬起时更新一个位图；左右各一位，免得"两个 Shift 只松一个"
@@ -487,35 +498,41 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 if (AutoDisableHit()) {
                     g_capsSkip = TRUE;
                     AutoDisableNotify(TRUE);
-                    CapsPassedNow();     /* 放行：CapsLock 会按系统原生切换一次 */
                     if (g_recording.load()) {
                         WCHAR pn[64] = L"?";
                         char pn8[192];
                         ConfigGetProcessName(GetForegroundWindow(), pn, 64);
                         HookW2U8(pn, pn8, sizeof(pn8));   /* 不能用 %S，见 HookW2U8 的说明 */
-                        CapLog("  Caps 不介入：前台程序 %s 命中 [AutoDisable] 名单", pn8);
+                        CapLog("  Caps 不介入：%s 在 [AutoDisable] 名单", pn8);
                     }
                     return CallNextHookEx(g_hook, nCode, wParam, lParam);
                 }
                 AutoDisableNotify(FALSE);
-                if (ChordKeyHeldBeforeCaps()) {
+                int who = -1;
+                if (ChordKeyHeldBeforeCaps(&who)) {
                     g_capsSkip = TRUE;      /* 本次会话完全不介入 */
-                    CapsPassedNow();    /* 放行：CapsLock 会按系统原生切换一次 */
-                    if (g_recording.load())
-                        CapLog("  Caps 不是和弦的第一个键（已有映射相关键按住），"
-                               "本次不介入，CapsLock 保持原功能");
+                    if (g_recording.load()) {
+                        /* ★ 这一行是"映射怎么突然没反应"的唯一现场：键名 + 按下
+                           时长。时长是"人手按着"与"幽灵卡键"的分界 —— 几百秒前按下、
+                           期间该键一个事件都没有的，只能是后者。 */
+                        char kn[24]; VkNameA(who, kn, sizeof(kn));
+                        ULONGLONG now = GetTickCount64();
+                        ULONGLONG t = (who >= 0 && who < 256) ? s_physTick[who] : 0;
+                        unsigned age = (t && now >= t) ? (unsigned)((now - t) / 1000) : 0;
+                        CapLog("  Caps 不介入：%s(0x%02X) 按住中（按下 %u 秒前）",
+                               kn, who, age);
+                    }
                     return CallNextHookEx(g_hook, nCode, wParam, lParam);
                 }
                 g_cMod = TRUE;
                 g_downMask = 0;
                 s_capsUsed = FALSE;      /* 新一轮和弦：还没有任何动作发生 */
                 g_probeArmed = FALSE;   /* 新一轮和弦：探测键从"未按过"开始 */
-                CapsSwallowedNow();     /* 记账：这一下 Caps 被我们吞了（见 main.c 的判据①） */
                 /* "钩子确实收到了 Caps、并且我们接管了" —— 这是记录模式里判断
                    "按键到底有没有进来"的唯一硬证据。没有这一行时，日志里
                    "Caps+J 没反应"与"用户根本没按"看起来完全一样。
                    前台进程名一并记下：失效往往**只**发生在某个程序里
-                   （提权窗口就是典型，见 main.c 的看门狗说明）。 */
+                   （提权窗口就是典型：UIPI 会把钩子投递整段滤掉）。 */
                 if (g_recording.load()) {
                     WCHAR pn[64] = L"?";
                     char pn8[192];
@@ -533,8 +550,7 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 g_cMod = FALSE;
                 g_downMask = 0;
                 if (g_recording.load())
-                    CapLog("  Caps 抬起：本次%s", s_capsUsed ? "触发过动作"
-                                                             : "没有触发动作（按单击处理）");
+                    CapLog("  Caps 抬起：%s", s_capsUsed ? "触发过动作" : "未触发动作（按单击）");
                 /* 单击 Caps：本次会话没触发过任何动作 -> 强制切输入法。
                    放在最前面：DragEnd / 打断那些是收尾动作，不影响判定。
                    （"反着按"与"命中 [AutoDisable]"那两条路在 down 时就已放行，
@@ -587,9 +603,11 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
                        (mode == MODE_ENHANCE) ? "增强(Alt)" : "选区(F)",
                        vk, down ? "按下" : "抬起", (int)ModeDown(mode));
             if (!g_cMod) return PASS_OR_SWALLOW(vk, down);
-            if (down) SwallowNote(vk);           /* 记下：它的 up 也要吞 */
-            else      SwallowTake(vk);           /* 这次 up 已吞，出表 */
-            return 1;   /* C 按住期间：修饰键本身不外泄 */
+            /* C 按住期间：修饰键本身不外泄。抬起照"这一次按下"的决定走 ——
+               down 当时放行过（比如先按 Alt 再按 Caps 时那一下），up 也必须
+               放行，否则系统侧会永久认为它按着（卡键）。 */
+            if (down) { SwallowNote(vk); return 1; }
+            return SWALLOW_UP_OR_PASS(vk);
         }
 
         /* ---- 未进入映射模式：放行 ---- */
@@ -598,7 +616,6 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
         /* ---- C 按住期间：` 键触发焦点探测（仅按下沿） ---- */
         if (vk == PROBE_KEY) {
             if (down) SwallowNote(vk);
-            else      SwallowTake(vk);           /* 这次 up 已吞，出表 */
             if (down && !g_probeArmed) {
                 if (g_cMod) s_capsUsed = TRUE;  /* 和弦确实触发了动作 */
                 g_probeArmed = TRUE;
@@ -606,7 +623,8 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
             } else if (!down) {
                 g_probeArmed = FALSE;
             }
-            return 1;
+            if (down) return 1;
+            return SWALLOW_UP_OR_PASS(vk);
         }
 
         /* ---- 触发键 ---- */
@@ -630,12 +648,13 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
                                  ModeSnapFlags());
                 }
             } else {
-                SwallowTake(vk);                 /* 这次 up 已吞，出表 */
+                BOOL sw = SwallowTake(vk);       /* 这次 up 是否吞，看此次按下的记账 */
                 if (g_downMask & bit) {          /* 每个键都能拿到自己的抬起 */
                     g_downMask &= ~bit;
                     PostMessageW(g_mainWnd, WM_TRIG_UP, (WPARAM)act,
                                  ModeSnapFlags());   /* 事件时刻的修饰快照 */
                 }
+                if (!sw) return CallNextHookEx(g_hook, nCode, wParam, lParam);
             }
             return 1;
         }
@@ -653,9 +672,8 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
            修饰键例外：始终吞（配对记账）—— 它们只会徒增"Alt 菜单/开始菜单/
            组合键失控"一类副作用，外部工具要的只是普通键 + 三键态。 */
         if (IsModifierVk(vk)) {
-            if (down) SwallowNote(vk);
-            else      SwallowTake(vk);
-            return 1;
+            if (down) { SwallowNote(vk); return 1; }
+            return SWALLOW_UP_OR_PASS(vk);
         }
         if (CfgBool(CFG_HYPER_PASSTHROUGH)) {
             if (down) {
@@ -671,10 +689,11 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
             }
             return 1;
         }
-        /* 关闭：维持既有承诺 —— 全部屏蔽（修饰键已在上面记账
-           返回；普通字母键量大且遗孤的 up 无害，不占表）。 */
-        if (!down) SwallowTake(vk);
-        return 1;
+        /* 关闭：维持既有承诺 —— C 按住期间全部屏蔽。
+           按下不再"只记修饰键"：普通键也一并记账，于是它的抬起同样只在本轮
+           按下被吞时才吞 —— 一一配对，任何一路都不会给系统留下"按着不放"。 */
+        if (down) { SwallowNote(vk); return 1; }
+        return SWALLOW_UP_OR_PASS(vk);
     }
     return CallNextHookEx(g_hook, nCode, wParam, lParam);
 }
@@ -711,7 +730,7 @@ static HHOOK g_mouseHook = NULL;
 
 static LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode != HC_ACTION) return CallNextHookEx(g_mouseHook, nCode, wParam, lParam);
-    s_lastMouseTick = GetTickCount64();     /* 看门狗判"输入是否从我们旁边过去了"，见文件头 */
+    s_lastMouseTick = GetTickCount64();     /* 开场快照"钩子有没有在收"用，见文件头 */
     s_mouseEvents++;
     const MSLLHOOKSTRUCT* m = (const MSLLHOOKSTRUCT*)lParam;
     /* 自己注入的事件一律放行：既不能让它们再触发一次逻辑，也不能让它们

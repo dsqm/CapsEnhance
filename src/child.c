@@ -89,7 +89,7 @@ BOOL ChildSpawn(const WCHAR* exe, WCHAR* cmd, const WCHAR* dir, HANDLE* outProc)
            后果是主程序退出后它可能多活一会儿 —— 帮助窗口还有自己的 3 分钟上限，
            不会永远留着。 */
         if (g_recording.load())
-            CapLog("  [子进程] 未能挂进 job（err=%lu），本次无父死子退保证", GetLastError());
+            CapLog("  [子进程] 未能挂进 job（err=%lu），无父死子退保证", GetLastError());
     }
     ResumeThread(pi.hThread);          /* 挂好了才放它跑（见文件头） */
     CloseHandle(pi.hThread);

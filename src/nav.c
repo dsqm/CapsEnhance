@@ -706,12 +706,10 @@ static BOOL UiaGetTextCaret(HWND hwnd, WCHAR** text, int* lenOut, int* caretOut)
                div）上。VSCode 源码 screenReaderContentSimple.ts 的
                updateScreenReaderContent()：只有 isScreenReaderOptimized() 时
                才把真实文本写进节点并同步 DOM selection；否则主动清空——
-               所以我们读到的是 1 字符占位。弃用本通道交给原生兜底，
-               并在日志里给出开启方法。 */
+               所以我们读到的是 1 字符占位。弃用本通道交给原生兜底。 */
             if (alen < 2) {
                 if (g_recording.load())
-                    CapLog("  UIA doc text len=%d -> a11y 占位。VSCode 请在 settings.json "
-                           "设 \"editor.accessibilitySupport\": \"on\" 后即可用按词跳转引擎", alen);
+                    CapLog("  UIA doc text len=%d -> a11y 占位，弃用", alen);
                 goto done;
             }
             if (idx > alen) idx = alen;
@@ -986,7 +984,7 @@ static BOOL ComRun(LPTHREAD_START_ROUTINE fn, ComJob* job, DWORD ms, const char*
     if (g_recording.load())
         /* 计数器用 Interlocked 写、就必须用 Interlocked 读：混用会被 /analyze
            判为 C28112（这条基线要求零告警）。 */
-        CapLog("  %s：跨进程调用超时 %ums（累计第 %d 次），放弃本次改走兜底",
+        CapLog("  %s：跨进程调用超时 %ums（累计 %d 次），改走兜底",
                what, (unsigned)ms, (int)InterlockedCompareExchange(&s_comStuck, 0, 0));
     return FALSE;
 }
@@ -1283,7 +1281,7 @@ static int NavJumpInner(int dir, BOOL shift) {
                     SendKeyOnce(VK_RIGHT, FALSE);
                     if (g_recording.load()) CapLog("  -> 探针未被吞（真走了一格），已补回 %d", tgt);
                 } else if (g_recording.load()) {
-                    CapLog("  -> 探针已被吞（\"吞一次输入\"的额度已用掉），光标停在 %d", tgt);
+                    CapLog("  -> 探针已被吞，光标停在 %d", tgt);
                 }
             }
         }
@@ -1362,8 +1360,7 @@ static int NavJumpInner(int dir, BOOL shift) {
                 /* Select 返回成功但光标未动（provider 静默忽略）：
                    光标仍在原位，从原 caret 算的 steps 依旧有效，安全退回箭头 */
                 if (g_recording.load())
-                    CapLog("  -> UIA Select 未生效(光标未动 c2=%d)，退回箭头。"
-                           "嫌慢可把该程序加入 [NativeWordJump]", c2);
+                    CapLog("  -> UIA Select 未生效（c2=%d），退回箭头", c2);
                 /* 连续两次无效 -> 本次会话内不再尝试（WPF 上它会让显示光标
                    闪一下却不生效，每次试一次就每次都闪） */
                 BOOL justDisabled = FALSE;

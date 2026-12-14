@@ -808,7 +808,7 @@ void TextGrabRun(POINT pt) {
            写不进剪贴板时这里就是用户唯一还能把文本捞回来的地方 —— 所以这条
            **不看记录模式**，否则浮层那句"文本已记入日志"就是假话。 */
         int cap = cleanLen > 4000 ? 4000 : cleanLen;
-        CapLog("  [复制] 剪贴板写入失败，全文如下（%d 字%s）：", cleanLen,
+        CapLog("  [复制] 剪贴板写入失败（%d 字%s）：", cleanLen,
                cap < cleanLen ? "，已截断" : "");
         CapLog("%.*ls", cap, clean);
         free(clean);

@@ -25,6 +25,7 @@ void ModeResetAll(void);                /* 暂停/重启：清按住状态 */
 int  ModeKeyCount(int mode);            /* 配置/测试用 */
 int  ModeKeyAt(int mode, int i);
 int  ModeKeysText(int mode, WCHAR* out, size_t cap); /* 拼 "Alt"（日志/测试） */
+void VkNameA(int vk, char* out, size_t cap); /* vk -> 日志用 ASCII 名（"ALT" / "D" / "VK5B"） */
 
 /* ---------- 动作执行线程（src/act.c） ----------
    把"会阻塞数百毫秒"的发送动作从主线程挪到专职线程，避免 WH_KEYBOARD_LL
@@ -111,28 +112,21 @@ BOOL HookInstall(void);
 void HookUninstall(void);
 BOOL HookMouseAvailable(void); /* 滚轮加速用的鼠标钩子是否装上了（装不上不影响主映射） */
 BOOL HookAutoDisabled(void);   /* [AutoDisable] 名单程序是否在前台（上次判定结果）—— 托盘提示重建用 */
-/* 钩子「看到输入」的证据，给 main.c 的存活看门狗用：键盘与鼠标**分开**记，
-   否则鼠标一动就把时间刷新了，"键盘钩子瞎了"永远看不出来（映射就是键盘）。
-   时刻是 GetTickCount64（0 = 装上以后还没见过任何输入）；计数是自启动以来的
-   HC_ACTION 次数（含注入、含我们会提前放行的输入 —— 与 GetLastInputInfo 同口径）。
-   另有 HookLastInputTick()：两者的较大值，只用于"最近一次看到任何输入"。 */
+/* 钩子「看到输入」的证据，给记录模式的开场快照用（"按键到底有没有进来"）：
+   键盘与鼠标**分开**记，否则鼠标一动就把时间刷新了，"键盘钩子瞎了"永远看不
+   出来（映射就是键盘）。时刻是 GetTickCount64（0 = 装上以后还没见过任何输入）；
+   计数是自启动以来的 HC_ACTION 次数（含注入、含我们会提前放行的输入）。 */
 ULONGLONG HookLastKeyTick(void);
 ULONGLONG HookLastMouseTick(void);
 LONGLONG  HookKeyEventCount(void);
 LONGLONG  HookMouseEventCount(void);
 /* 物理按键（不含注入）的计数与时刻，以及"最近一次物理 Caps 按下"。
    注入也走同一个钩子，所以总数涨了不代表用户的键进来了（虚拟机抓走键盘时正是
-   如此）；物理计数长期为 0 才是"键根本没进来"的硬证据。CapsLock 变了而物理 Caps
-   不在 3 秒内，说明那一下不是用户按的 Caps（虚拟机/远程桌面在同步锁定键状态）。 */
+   如此）；物理计数长期为 0 才是"键根本没进来"的硬证据。物理 Caps 的时刻原先给
+   看门狗判"CapsLock 变了是不是用户按的"用，判据删掉后留作诊断事实。 */
 LONGLONG  HookKeyPhysCount(void);
 ULONGLONG HookLastPhysKeyTick(void);
 ULONGLONG HookLastPhysCapsDown(void);
-/* 记一笔"这一次 Caps 的处理结果"，给看门狗判据①分类用：
-   放行（反着按 / 暂停 / 自动屏蔽 / 我们注入的 CapsLock）-> CapsPassedNow()；
-   吞掉（正常和弦首键）-> CapsSwallowedNow()。看门狗看到 CapsLock 变了就按最近一笔
-   归类：放行 -> 预期不告警；吞掉 -> 真异常；都没见到 -> 外部改了状态（虚拟机同步）。 */
-void CapsPassedNow(void);
-void CapsSwallowedNow(void);
 BOOL PhysKeyDown(int vk);   /* 真实（非注入）按键是否物理按住 —— 判断卡键用 */
 BOOL PhysKeyObservedDown(int vk); /* 同上，但只认钩子亲眼见过的按下（g_phys==1）；
                                      启动播种的按住（==2）不算 —— 清卡键的重启语义用，见 send.c */

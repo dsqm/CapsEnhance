@@ -267,7 +267,7 @@ static DWORD WINAPI DragThread(LPVOID p) {
             if (!DragOutReached(press, to, DRAG_OUT_THRESHOLD_PX)) {
                 if (!endReq) continue;          /* 阈值内：继续等（或等松手） */
                 if (g_recording.load())
-                    CapLog("  [拖拽] 结束（未越过拖出阈值，窗口未动）");
+                    CapLog("  [拖拽] 结束（未过阈值，窗口未动）");
                 EnterCriticalSection(&s_lane.cs);
                 s_hwnd = NULL;
                 s_pending = FALSE;

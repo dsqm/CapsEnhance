@@ -241,7 +241,7 @@ BOOL WinMoveWindowToCursor(HWND hwnd) {
         if (g_recording.load()) {
             char cls8[64];
             ClassNameToAnsi(hwnd, cls8, 64);
-            CapLog("  [窗口] 全屏窗口不做移动 cls=%s（C+Q 只挪普通/最大化窗口）",
+            CapLog("  [窗口] 全屏窗口不移动 cls=%s",
                    cls8[0] ? cls8 : "?");
         }
         return FALSE;
@@ -284,7 +284,7 @@ BOOL WinMoveWindowToCursor(HWND hwnd) {
         if (g_recording.load()) {
             char cls8[64];
             ClassNameToAnsi(hwnd, cls8, 64);
-            CapLog("  [窗口] 最大化且已在光标所在显示器，不还原不挪（避免抖一下） cls=%s",
+            CapLog("  [窗口] 最大化且同屏，不移动 cls=%s",
                    cls8[0] ? cls8 : "?");
         }
         return TRUE;

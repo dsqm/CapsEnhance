@@ -244,6 +244,23 @@ static void VkText(int vk, WCHAR* out, size_t cap) {
     }
 }
 
+/* 虚拟键 -> 日志用的 ASCII 名字（"ALT" / "D" / "VK5B"）。
+   单独一份而不是复用 VkText：日志走的是 UTF-8 字节流，见 main.c 里
+   "日志里不要用 %S 打宽字符串"那条 —— 这里直接产出窄字符，调用点不必再转。 */
+void VkNameA(int vk, char* out, size_t cap) {
+    if (!out || !cap) return;
+    int k = ShortestNameIdx(vk);
+    if (k >= 0) {
+        _snprintf_s(out, cap, _TRUNCATE, "%s", kKeyNames[k].name);
+        for (char* p = out; *p; p++)
+            if (*p >= 'a' && *p <= 'z') *p = (char)(*p - 'a' + 'A');
+    } else if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) {
+        _snprintf_s(out, cap, _TRUNCATE, "%c", (char)vk);
+    } else {
+        _snprintf_s(out, cap, _TRUNCATE, "VK%02X", vk);
+    }
+}
+
 /* 拼可读文本，便于日志与测试断言（默认增强模式 -> "Alt"）。 */
 int ModeKeysText(int mode, WCHAR* out, size_t cap) {
     const ModeDef* m = ModeOf(mode);

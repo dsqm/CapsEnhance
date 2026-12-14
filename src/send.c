@@ -510,7 +510,7 @@ void SendPasteCombo(BOOL shiftInsert) {
     /* 目标程序的完整性级别高于本进程时 UIPI 会整批拒掉（返回 0）——
        现象是"按了 Caps+V 什么都没发生"，只有日志能看出是被拒了。 */
     if (sent != (UINT)n && g_recording.load())
-        CapLog("  !! 粘贴键注入被拒 sent=%u/%d err=%lu（目标权限更高？）",
+        CapLog("  !! 粘贴键注入被拒 sent=%u/%d err=%lu",
                (unsigned)sent, n, (unsigned long)GetLastError());
     SendHyperResume();
 }

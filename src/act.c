@@ -67,7 +67,7 @@ static void RunJob(const ActJob* j) {
                对方卡住就能把调用者拖住 —— 和执行线程存在的理由同源（见文件头），
                所以也在这一层执行，不走主线程。 */
             if (!WinMoveFocusedToCursor() && g_recording.load())
-                CapLog("  [窗口] 没有可挪的前台窗口（桌面/任务栏，或就是本程序自己）");
+                CapLog("  [窗口] 无可挪的前台窗口");
         } else if (ActHasFlag(act, ACTF_PIN)) {
             /* 窗口置顶（C+T）：真正的 SetWindowPos / 建边框 / 画图都在 pin.c
                自己的线程上（那里才有消息循环，WinEvent 与定时器都挂得住）。
@@ -111,7 +111,7 @@ static void RunJob(const ActJob* j) {
                 long long c1 = NavFocusCaret();
                 CapLog("  [注入] %s -> vk=0x%02X shift=%d  光标 %lld -> %lld%s",
                        ActName(act), ActOutVk(act), j->shf ? 1 : 0, c0, c1,
-                       (c0 >= 0 && c1 == c0) ? "   <<< 发了但光标没动" : "");
+                       (c0 >= 0 && c1 == c0) ? "   <<< 光标未动" : "");
             }
         }
     }
@@ -293,7 +293,7 @@ static void WheelPost(int delta, int n, BOOL horz, BOOL full) {
         /* 记一行：否则日志里只有钩子那句"滚轮 纵 …"，看不出"为什么后面什么都没有"
            —— 排查"有时候不加速"时，"是配置关了"和"是被丢了"必须能分开。 */
         if (g_recording.load())
-            CapLog("  滚轮补发：跳过（倍数<=1，该组合已关闭）n=%d", n);
+            CapLog("  滚轮补发：跳过（倍数<=1）n=%d", n);
         return;
     }
     if (!LaneLive(&s_wLane)) {
@@ -841,7 +841,7 @@ void ActStop(void) {
        返回后主线程照常往下走。） */
     if (!LaneJoin(&s_lane, 5000)) {
         if (g_recording.load())
-            CapLog("  !! 动作线程 5s 未退出，跳过共享对象销毁（防拆正在使用的锁/事件）");
+            CapLog("  !! 动作线程 5s 未退出，跳过共享对象销毁");
         return;
     }
     /* 所有注入车道都已 join，此刻没人再改 Hyper 状态 —— 把计数与"按着"的

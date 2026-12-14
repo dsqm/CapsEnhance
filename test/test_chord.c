@@ -51,12 +51,6 @@ static void ResetImeRec(void) {
 #include "test_fails.h"   /* 失败项清单：汇总时再列一遍，省得往上翻 */
 #include "test_sandbox.h" /* 左上角横幅 + 小窗槽位 + Esc 中止（本测会动光标/前台） */
 
-/* 场景AO 用：把"系统里的 CapsLock 锁定状态"换成可控值。
-   真去切系统 CapsLock 会把跑测试的人的键盘锁成大写，所以 main.c 留了
-   g_capsStateFn 这个替换点（看门狗只通过 CapsLockedNow() 读状态）。 */
-static BOOL s_fakeCapsLock = FALSE;
-static BOOL FakeCapsLocked(void) { return s_fakeCapsLock; }
-
 /* 按词跳转桩：本测试只验证模式修饰/补齐/自动滚动，不测文本解析。
    g_slowJumpMs != 0 时模拟"真按词跳转要几百毫秒"（同步 IPC + COM 往返），
    供场景AC构造"跳词占住执行线程时又按键"的确定性时序。
@@ -1815,6 +1809,66 @@ int main(void) {
     Pump(60); Drain();
     CHECK(!ModeDown(MODE_ENHANCE), "Z: 会话结束后无残留修饰状态");
 
+    /* ---- 场景AW：卡键断根 —— 记账只认"这一次按下" ----
+       真实故障链：漏收一次抬起（主线程停顿期间系统跳过钩子、锁屏、虚拟机抓走
+       键盘）会让跨按下的吞放记录永久留着；之后用户真的按一下那个键（down 放行），
+       它的 up 却撞上残留记录被吞掉 —— 系统侧从此认为该键一直按着。再往后每次按
+       Caps 都被判成"反着按"整段放行，映射就此失效，只能重启或外部清卡键工具
+       才修得回来。三条都要钉住：
+         ① 漏收抬起留下的记账，不许吃掉**下一次**按住的抬起；
+         ② 播种态（锁屏/暂停复位时按"系统认为按着"播进来的）不参与"反着按"判定；
+         ③ 真被挡住时，日志里必须直接点名是哪个键。 */
+    Reset();
+    CHECK(Sim(CLI_CAPS, TRUE) == 1, "AW: Caps 先按 -> 介入");
+    CHECK(Sim(VK_LMENU, TRUE) == 1, "AW: 弦内 Alt 按下被吞（记账）");
+    CHECK(Sim(CLI_CAPS, FALSE) == 1, "AW: 松 Caps 结束会话");
+    /* 制造故障前态：Alt 的抬起"漏收"（不送事件），系统侧也因为 down 被吞而不知道
+       它按着 —— 接下来用户真实按一次 Alt，down 放行、它的 up 必须同样放行。 */
+    t_sys[VK_LMENU] = 0;
+    CHECK(Sim(VK_LMENU, TRUE) == 0, "AW: 弦外 Alt 按下放行（系统看到 down）");
+    CHECK(Sim(VK_LMENU, FALSE) == 0,
+          "AW: **它的抬起也必须放行** —— 残留记账不许吞掉下一次按住的抬起");
+    CHECK(t_sys[VK_LMENU] == 0 && g_phys[VK_LMENU] == 0,
+          "AW: 系统侧与物理表都没有残留按住（不会卡键）");
+    Pump(60); Drain();
+
+    /* ② 播种态：系统说按着、我们没亲见过按下 -> 不当作"用户先按住了映射键" */
+    Reset();
+    t_sys[VK_LMENU] = 1;           /* 系统认为 Alt 一直按着（外部卡键） */
+    g_phys[VK_LMENU] = 2;          /* 但那是复位时"播种"进来的，没亲见按下 */
+    CHECK(Sim(CLI_CAPS, TRUE) == 1 && g_cMod,
+          "AW: 播种态不挡 Caps —— 外部卡键不会把映射永久焊死");
+    Sim(CLI_CAPS, FALSE);
+    Pump(60); Drain();
+    CHECK(t_sys[VK_LMENU] == 1, "AW: 播种态本身不被改写（只是不参与判定）");
+
+    /* ③ 真被挡住（亲见按下 + 系统也认为按着）时：日志必须点名那个键 */
+    Reset();
+    {
+        if (g_state.paused) ApplyPauseState();
+        if (g_recording.load()) RecToggle(REC_SRC_CHORD);
+        RecToggle(REC_SRC_TRAY);
+        WCHAR logW[MAX_PATH];
+        wcscpy_s(logW, MAX_PATH, g_logPath);   /* 开记录后先取路径：下面还会再开一次 */
+
+        t_sys[VK_LMENU] = 1;
+        g_phys[VK_LMENU] = 1;
+        s_physTick[VK_LMENU] = GetTickCount64();
+        CHECK(Sim(CLI_CAPS, TRUE) == 0, "AW: 真按住 Alt 时 Caps 仍按「反着按」放行");
+        Sim(CLI_CAPS, FALSE);
+        CHECK(LogHasIn(logW, "Caps 不介入：ALT(0xA4) 按住中"),
+              "AW: 日志直接点名挡住 Caps 的键（不必再猜是谁）");
+        CHECK(LogHasIn(logW, "按下 "), "AW: 日志带上按下时长（一眼分辨人手按着还是幽灵）");
+
+        RecToggle(REC_SRC_TRAY);
+        CHECK(!g_recording.load(), "AW: 收尾 —— 记录已关闭");
+        t_sys[VK_LMENU] = 0;
+        g_phys[VK_LMENU] = 0;
+        s_physTick[VK_LMENU] = 0;
+        g_balloonPath[0] = 0;   /* 结束记录会留下"点开这份日志"的气泡目标，清掉 */
+    }
+    Pump(60); Drain();
+
     /* ---- 场景AA：残留自愈 ----
        物理表说"某键按着"、系统并不认为按着 —— 那是我们漏收过抬起事件
        （例如锁屏时松开）。这种残留若不清，往后每次 Caps 都被判成"反着按"
@@ -3084,65 +3138,37 @@ int main(void) {
         }
     }
 
-    /* ---- 场景AO：CapsLock 自切的分类（"反着按"不算失效） ----
-       判据①原先靠"记账 / 扣账"压制误报，账一有偏差就误伤：实测用户按错顺序
-       （先按 J 再按 Caps）时，那一下 CapsLock 切换本来是**故意放行**的，却弹了
-       "映射疑似失效"。现在改成直接看事实：这一次 Caps 是我们**放行**的还是
-       **吞掉**的。两个方向都要钉住：
-         ① 放行（反着按）→ 切换是预期，绝不告警；
-         ② 吞掉却还是被切 → 真异常，必须记下来。 */
+    /* ---- 场景AO：主线程停顿只进"前情" ----
+       停顿期间系统会跳过钩子事件（最容易漏掉的是抬起 —— 卡键的上游），所以要
+       留证据；但它**不再**当场写盘、也不再弹气泡。 */
     {
         if (g_state.paused) ApplyPauseState();
         if (g_recording.load()) RecToggle(REC_SRC_CHORD);
-        g_capsStateFn = FakeCapsLocked;
-        s_fakeCapsLock = FALSE;
-        WatchTick();                            /* 第一拍：建立 CapsLock 基线 */
-        RecToggle(REC_SRC_TRAY);                 /* 开一份日志，看有没有写告警 */
-        WCHAR logA[MAX_PATH];
-        wcscpy_s(logA, MAX_PATH, g_logPath);
-
-        /* ① 反着按：先按住 J、再按 Caps（我们的放行路径），系统随后真的切了状态。
-           必须走 Sim 而不是 Key：反着按的判定要过 SysKeyHeld 那道交叉校验
-           （"系统也觉得 J 还按着"），只有 Sim 会把它同步进测试的系统表。 */
-        Sim('J', TRUE); Pump(5);
-        Sim(CLI_CAPS, TRUE); Pump(5);
-        Sim(CLI_CAPS, FALSE); Pump(5);
-        Sim('J', FALSE); Pump(5);
-        s_fakeCapsLock = TRUE;
-        WatchTick();
-        CHECK(!LogHasIn(logA, "疑似映射"), "AO: 反着按之后的 CapsLock 切换不写告警");
-        CHECK(g_balloonPath[0] == 0, "AO: 反着按不弹气泡");
-
-        /* ② 正常和弦首键（Caps 被我们吞掉），状态却仍然变了 = 真异常 */
-        Sim(CLI_CAPS, TRUE); Pump(5);
-        Sim(CLI_CAPS, FALSE); Pump(5);
-        s_fakeCapsLock = FALSE;
-        WatchTick();
-        CHECK(LogHasIn(logA, "疑似映射异常"), "AO: Caps 被吞掉却仍被切换 -> 记为异常");
-
+        RecToggle(REC_SRC_TRAY);                 /* 先开一份，把缓冲清进去 */
         RecToggle(REC_SRC_TRAY);
-        g_capsStateFn = NULL;
+        WCHAR balBefore[260];
+        wcscpy_s(balBefore, 260, g_balloonPath);
+        s_lastTick = GetTickCount64() - 2000;    /* 伪造：上一拍在 2 秒前 = 停顿约 1 秒 */
+        WatchTick();
+        CHECK(_wcsicmp(balBefore, g_balloonPath) == 0, "AO: 停顿不弹任何气泡");
+        RecToggle(REC_SRC_TRAY);                 /* 这一次的前情里应当带上那行停顿 */
+        WCHAR logStall[MAX_PATH];
+        wcscpy_s(logStall, MAX_PATH, g_logPath);
+        CHECK(LogHasIn(logStall, "主线程停顿"), "AO: 停顿被记进前情，开记录时一并带出");
+        RecToggle(REC_SRC_TRAY);
         CHECK(!g_recording.load(), "AO: 收尾 —— 记录已关闭");
     }
 
     /* ---- 场景AP：日志文件名与行首日期 ----
-       未开始记录时的告警原先落在兜底的 `CapsEnhance.log`：不带日期，跨几天的
-       告警堆在一个文件里，行首又只有时分秒 —— 事后判断不了"这是哪一天的几点"。
-       现在按本地日期一天一个文件、行首带完整日期；会话日志仍是
-       `CapsEnhance-<YYYYMMDD>-<HHMMSS>.log`，两种名字必须一眼分得开（
-       logsmoke 靠 `CapsEnhance-*.log` 找会话日志，名字撞了就会去验错文件）。 */
+       一次记录一个文件（`CapsEnhance-<YYYYMMDD>-<HHMMSS>.log`，同一秒再开带
+       序号）；行首是完整日期。**不开记录就不写任何日志**，所以这里顺带钉住
+       "结束之后那几行收尾仍落回同一份文件"（事后最常回看的就是它们）。 */
     {
         SYSTEMTIME st; memset(&st, 0, sizeof(st));
         st.wYear = 2026; st.wMonth = 3; st.wDay = 7;
         st.wHour = 8;    st.wMinute = 9; st.wSecond = 10;
 
-        WCHAR bg[MAX_PATH], sess[MAX_PATH];
-        log_bg_name(bg, MAX_PATH, L"D:\\x\\log", &st);
-        CHECK(wcscmp(bg, L"D:\\x\\log\\CapsEnhanceBackground-20260307.log") == 0,
-              "AP: 背景日志按本地日期一天一个文件");
-        CHECK(wcsncmp(bg + 9 /* 跳过 "D:\\x\\log\\" */, L"CapsEnhance-", 12) != 0,
-              "AP: 背景日志名不是会话日志的形状（不会被 CapsEnhance-*.log 认错）");
-
+        WCHAR sess[MAX_PATH];
         log_sess_name(sess, MAX_PATH, L"D:\\x\\log", &st, 0);
         CHECK(wcscmp(sess, L"D:\\x\\log\\CapsEnhance-20260307-080910.log") == 0,
               "AP: 会话日志名是 <日期>-<时分秒>");
@@ -3160,7 +3186,10 @@ int main(void) {
         char head[64];
         BOOL hasLine = LogLineWith(logA, "AP 行首日期标记", head, sizeof(head));
         CHECK(hasLine && IsDatePrefix(head), "AP: 日志行首是完整日期 <YYYY-MM-DD> <时:分:秒.毫秒>");
-        RecToggle(REC_SRC_TRAY);
+        RecToggle(REC_SRC_TRAY);                 /* 结束记录 */
+        CapLog("AP 结束后的收尾行");
+        CHECK(LogHasIn(logA, "AP 结束后的收尾行"),
+              "AP: 结束记录之后的收尾行仍落在同一份文件里（点开就能看到）");
         CHECK(!g_recording.load(), "AP: 收尾 —— 记录已关闭");
     }
 

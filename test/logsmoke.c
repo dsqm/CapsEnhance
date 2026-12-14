@@ -44,9 +44,9 @@ static long long file_size(const WCHAR* p) {
 }
 
 /* 会话日志名：CapsEnhance-<YYYYMMDD>-<HHMMSS>[-<序号>].log。
-   按形状逐段判，不用 `CapsEnhance-*.log` 一把梭：同目录下还按日放着背景日志
-   （CapsEnhanceBackground-<YYYYMMDD>.log），宽松匹配会把那份当成"最新会话"，
-   然后拿它去验轮转 —— 一份本来就没超限的文件自然验不过。 */
+    按形状逐段判，不用 `CapsEnhance-*.log` 一把梭：宽松匹配会把别的形状
+    （例如早先按日命名的背景日志，若还有人留着旧文件）当成"最新会话"，
+    然后拿它去验轮转 —— 一份本来就没超限的文件自然验不过。 */
 static BOOL is_session_name(const WCHAR* name) {
     static const WCHAR* pfx = L"CapsEnhance-";
     size_t n = wcslen(pfx);
@@ -66,11 +66,10 @@ static BOOL is_session_name(const WCHAR* name) {
 
 /* 删掉本次冒烟**自己产生的**会话日志（写入时间晚于 startedFt 的那些）。
    不要写成"删光 log\ 下所有 CapsEnhance*.log"：那里面还有用户自己的记录
-   ——跑一次 CI 就把人家的历史诊断记录清空，实测踩过（本次开发中就删掉过
-   一份用户刚录的会话日志）。
-   按日命名的那份背景日志（CapsEnhanceBackground-<YYYYMMDD>.log）**一概不碰**：
-   它可能同时装着用户今天早些时候的真实告警，就算本次冒烟往里补了一行，
-   删整份也是删掉了别人的证据。 */
+    ——跑一次 CI 就把人家的历史诊断记录清空，实测踩过（本次开发中就删掉过
+    一份用户刚录的会话日志）。
+    不是会话形状的文件（含早先按日命名的背景日志）**一概不碰**：它们可能装着
+    用户自己的历史证据，删整份就等于删掉了别人的现场。 */
 static void clear_new_logs(const FILETIME* startedFt) {
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW(logpattern(L"CapsEnhance*.log"), &fd);
